@@ -1,0 +1,131 @@
+// SPDX-FileCopyrightText: © 2023 Tenstorrent Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include <cstdint>
+
+#include "compute_kernel_api/common.h"
+#include "compute_kernel_api/eltwise_binary_sfpu.h"
+#include "compute_kernel_api/eltwise_unary/eltwise_unary.h"
+#include "compute_kernel_api/tile_move_copy.h"
+
+#include "compute_kernel_api/matmul.h"
+#include "compute_kernel_api/eltwise_unary/clamp.h"
+#include "compute_kernel_api/eltwise_unary/sqrt.h"
+#include "compute_kernel_api/cumsum.h"
+#include "compute_kernel_api/eltwise_binary.h"
+#include "compute_kernel_api/binary_bitwise_sfpu.h"
+#include "compute_kernel_api/transpose_wh_dest.h"
+#include "compute_kernel_api/copy_dest_values.h"
+#include "compute_kernel_api/reshuffle.h"
+#include "hostdevcommon/kernel_structs.h"
+
+using std::uint32_t;
+
+ALWI void cholskey_subroutine (
+    const tt::CBIndex chol_cb, 
+    const tt::CBIndex mask_cb,
+    const tt::CBIndex output_cb)
+{
+    constexpr uint32_t TILE_DIM = 32;
+    constexpr uint32_t CHOL_DEST_IDX = 0;
+    constexpr uint32_t MASK_DEST_IDX = 1;
+    constexpr uint32_t SCRATCH_DEST_IDX = 2;
+    constexpr uint32_t SCRATCH_DEST1_IDX = 3;
+
+    // Wait for matrix inside chol_cb
+    cb_wait_front(chol_cb, 1);
+
+    tile_regs_acquire();
+
+    binary_op_init_common(chol_cb, mask_cb, output_cb);  // Unpack, Math, Pack
+
+    copy_tile_to_dst_init_short(chol_cb);
+    copy_tile(chol_cb, 0, CHOL_DEST_IDX);
+    
+    copy_tile_to_dst_init_short(mask_cb);
+    copy_tile(mask_cb, 0, MASK_DEST_IDX);
+
+    mul_binary_tile_init();
+    mul_binary_tile(CHOL_DEST_IDX, MASK_DEST_IDX, SCRATCH_DEST_IDX);
+
+    unary_op_init_common(mask_cb, output_cb);
+    cumsum_tile_init();
+    cumsum_tile(SCRATCH_DEST_IDX);
+
+    sqrt_tile_init();
+    sqrt_tile(SCRATCH_DEST_IDX);
+
+    div_binary_tile_init();
+    div_binary_tile(CHOL_DEST_IDX, SCRATCH_DEST_IDX, SCRATCH_DEST_IDX);
+    
+    copy_dest_values_init();
+    copy_dest_values(SCRATCH_DEST1_IDX, MASK_DEST_IDX);
+
+    cumsum_tile_init();
+    cumsum_tile(SCRATCH_DEST1_IDX);
+
+    mul_binary_tile_init();
+    mul_binary_tile(SCRATCH_DEST_IDX, SCRATCH_DEST1_IDX, SCRATCH_DEST_IDX);
+
+    transpose_wh_dest_init_short();
+    transpose_wh_dest(SCRATCH_DEST_IDX);
+
+    tile_regs_commit();
+
+// ------ PACKER THREAD -------- //
+    tile_regs_wait();
+
+    cb_reserve_back(output_cb, 1);
+    pack_tile(SCRATCH_DEST_IDX, output_cb);
+    cb_push_back(output_cb, 1);
+
+    tile_regs_release();
+}
+
+
+
+namespace NAMESPACE {
+/**
+ * @brief Main kernel function for batched matrix multiplication (BMM).
+ *
+ * This function performs a blocked outer product matrix multiplication using tiles.
+ * It initializes the matrix engine (FPU) and sets up circular buffers for input and output.
+ * For each output tile (indexed by mt and nt), it:
+ *   - Acquires the destination buffer.
+ *   - Iterates over the K dimension (kt), waiting for input tiles to be available in the circular buffers.
+ *   - Performs a tile-wise matrix multiplication using `matmul_tiles`.
+ *   - Pops the used tiles from the input buffers.
+ *   - After processing all K tiles, reserves space in the output buffer, packs the result tile, and pushes it to the
+ * output buffer.
+ *   - Releases the destination buffer.
+ *
+ * Compile-time arguments:
+ *   - Mt: Number of output tile rows.
+ *   - Kt: Number of tiles in the reduction dimension.
+ *   - Nt: Number of output tile columns.
+ *
+ * Circular buffers:
+ *   - cb_in0: Input buffer for matrix A tiles.
+ *   - cb_in1: Input buffer for matrix B tiles.
+ *   - cb_out: Output buffer for result tiles.
+ *
+ * Assumes that input tiles are provided in the correct order and that the reader is responsible for supplying
+ * the appropriate tiles for each output tile computation.
+ */
+
+void MAIN {
+    const uint32_t Mt = get_compile_time_arg_val(0);
+    const uint32_t Kt = get_compile_time_arg_val(1);
+    const uint32_t Nt = get_compile_time_arg_val(2);
+
+    constexpr tt::CBIndex cb_in0 = tt::CBIndex::c_0;
+    constexpr tt::CBIndex cb_in1 = tt::CBIndex::c_1;
+    constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
+
+    constexpr uint32_t DIM = 32;
+
+    cholskey_subroutine(cb_in0, cb_in1, cb_out);
+}
+
+}  // namespace NAMESPACE

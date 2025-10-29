@@ -210,7 +210,7 @@ void golden_matmul(
 // The input a is of size MxK, input b is of size KxN, and the output c is of size MxN.
 // For this function, M, N and N must be divisible by TILE_HEIGHT and TILE_WIDTH respectively as that is the native unit
 // of computation on the accelerator.
-void matmul_single_core(
+void cholesky_single_core(
     const std::vector<bfloat16>& a,
     const std::vector<bfloat16>& b,
     std::vector<bfloat16>& output,
@@ -218,7 +218,9 @@ void matmul_single_core(
     uint32_t M,
     uint32_t N,
     uint32_t K,
-    const std::shared_ptr<distributed::MeshDevice>& mesh_device) {
+    uint32_t NUM_MASKS,
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device) 
+{
     // Set up mesh command queue, workload, device range, and program. This is a single-core example using core {0,0}.
     distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
     distributed::MeshWorkload workload;
@@ -318,7 +320,7 @@ void matmul_single_core(
     uint32_t src0_addr = src0_dram_buffer->address();
     uint32_t src1_addr = src1_dram_buffer->address();
     uint32_t dst_addr = dst_dram_buffer->address();
-    tt_metal::SetRuntimeArgs(program, reader_id, core, {src0_addr, src1_addr, Mt, Kt, Nt});
+    tt_metal::SetRuntimeArgs(program, reader_id, core, {src0_addr, src1_addr, Mt, Kt, NUM_MASKS});
 
     tt_metal::SetRuntimeArgs(program, writer_id, core, {dst_addr, Mt, Kt, Nt});
     // NOTE: Note that we never set the runtime arguments for the compute kernel. This is because everything needed has
@@ -374,9 +376,10 @@ int main() {
         std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
 
         // parameters for the matrix multiplication
+        constexpr uint32_t MASK_COUNT = 1;
         constexpr uint32_t M = TILE_HEIGHT;  // user-defined
         constexpr uint32_t N = TILE_WIDTH;  // user-defined
-        constexpr uint32_t K = TILE_WIDTH;  // user-defined
+        constexpr uint32_t K = TILE_HEIGHT;  // user-defined
 
         static_assert(M % TILE_HEIGHT == 0, "M must be divisible by TILE_HEIGHT");
         static_assert(N % TILE_WIDTH == 0, "N must be divisible by TILE_WIDTH");
@@ -386,7 +389,7 @@ int main() {
         std::mt19937 rng(std::random_device{}());
         std::uniform_real_distribution<float> dist(1.0f, 10.0f);
         std::vector<bfloat16> src0_vec(M * K);
-        std::vector<bfloat16> src1_vec(K * N);
+        std::vector<bfloat16> src1_vec(MASK_COUNT * TILE_HEIGHT * TILE_WIDTH);
 
         for (bfloat16& v : src0_vec) {
             v = bfloat16(dist(rng));
@@ -399,8 +402,7 @@ int main() {
         src1_vec[0] = bfloat16(1.0f);
 
         // Golden Matmul running on CPU so we can compare later
-        std::vector<bfloat16> golden_vec(M * N, 0);
-        golden_matmul(src0_vec, src1_vec, golden_vec, M, N, K);
+        std::vector<bfloat16> golden_vec(TILE_HEIGHT * TILE_WIDTH, 0);
 
         // Tilize the input vectors to match the expected tiled layout for the device
         // The Tenstorrent hardware operates on data in 32x32 tiles rather than standard row-major format.
@@ -408,12 +410,15 @@ int main() {
         // This transformation groups elements into 32x32 blocks and reorders them in memory so that each tile
         // (32x32 elements) is stored contiguously. This matches the native data access patterns of the matrix engine
         // and enables efficient operations on the accelerator.
-        src0_vec = tilize_nfaces(src0_vec, M, K);
-        src1_vec = tilize_nfaces(src1_vec, K, N);
+        src0_vec = tilize_nfaces(src0_vec, TILE_HEIGHT, TILE_WIDTH);
+        src1_vec = tilize_nfaces(src1_vec, MASK_COUNT * TILE_HEIGHT, TILE_WIDTH);
 
         // Invoke the matrix multiplication on the device
-        std::vector<bfloat16> result_vec(M * N, 0);
-        matmul_single_core(src0_vec, src1_vec, result_vec, false, M, N, K, mesh_device);
+        constexpr uint32_t RESULT_VEC_SIZE = TILE_HEIGHT * TILE_WIDTH;
+
+        std::vector<bfloat16> result_vec(RESULT_VEC_SIZE);
+        cholesky_single_core(src0_vec, src1_vec, result_vec, false, M, N, K, MASK_COUNT, mesh_device);
+        
         // Reverse the tilization to get the result in the row-major format that the CPU expects
         result_vec = untilize_nfaces(result_vec, M, N);
         src0_vec = untilize_nfaces(src0_vec, M, K);

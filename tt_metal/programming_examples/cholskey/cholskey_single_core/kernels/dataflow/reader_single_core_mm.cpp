@@ -13,7 +13,7 @@ void kernel_main() {
     uint32_t src1_addr = get_arg_val<uint32_t>(1);
     uint32_t Mt = get_arg_val<uint32_t>(2);
     uint32_t Kt = get_arg_val<uint32_t>(3);
-    uint32_t Nt = get_arg_val<uint32_t>(4);
+    uint32_t NUM_MASKS = get_arg_val<uint32_t>(4);
 
     constexpr uint32_t cb_id_in0 = 0;
     constexpr uint32_t cb_id_in1 = 1;
@@ -29,26 +29,24 @@ void kernel_main() {
     // Dimension names are called M, N and K. `t` in `mt` means tile.
     for (uint32_t mt = 0; mt < Mt; mt++) {
         uint32_t itileB = 0;
-        for (uint32_t nt = 0; nt < Nt; nt++) {
-            for (uint32_t kt = 0; kt < Kt; kt++) {
-                {                                          // Read A's tile at (mt, kt)
-                    uint32_t a_tile_index = mt * Kt + kt;  // A is MK, so we stride by Kt
-                    cb_reserve_back(cb_id_in0, 1);
-                    uint32_t l1_write_addr_in0 = get_write_ptr(cb_id_in0);
-                    noc_async_read_tile(a_tile_index, s0, l1_write_addr_in0);
-                    noc_async_read_barrier();
-                    cb_push_back(cb_id_in0, 1);
-                }
-
-                {                                          // Read B's tile at (kt, nt)
-                    uint32_t b_tile_index = kt * Nt + nt;  // B is KN, so we stride by Nt
-                    cb_reserve_back(cb_id_in1, 1);
-                    uint32_t l1_write_addr_in1 = get_write_ptr(cb_id_in1);
-                    noc_async_read_tile(b_tile_index, s1, l1_write_addr_in1);
-                    noc_async_read_barrier();
-                    cb_push_back(cb_id_in1, 1);
-                }
-            }  // Kt loop
-        }  // Nt loop
+        for (uint32_t kt = 0; kt < Kt; kt++) {
+            {                                          // Read A's tile at (mt, kt)
+                uint32_t a_tile_index = mt * Kt + kt;  // A is MK, so we stride by Kt
+                cb_reserve_back(cb_id_in0, 1);
+                uint32_t l1_write_addr_in0 = get_write_ptr(cb_id_in0);
+                noc_async_read_tile(a_tile_index, s0, l1_write_addr_in0);
+                noc_async_read_barrier();
+                cb_push_back(cb_id_in0, 1);
+            }
+        }  // Kt loop  // Nt loop
     }  // Mt loop
+
+    for (uint32_t mask_idx = 0; mask_idx < NUM_MASKS; mask_idx++) {                                          // Read B's tile at (kt, nt)
+        uint32_t b_tile_index = mask_idx;  // B is KN, so we stride by Nt
+        cb_reserve_back(cb_id_in1, 1);
+        uint32_t l1_write_addr_in1 = get_write_ptr(cb_id_in1);
+        noc_async_read_tile(b_tile_index, s1, l1_write_addr_in1);
+        noc_async_read_barrier();
+        cb_push_back(cb_id_in1, 1);
+    }
 }

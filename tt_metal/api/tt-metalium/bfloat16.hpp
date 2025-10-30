@@ -54,6 +54,7 @@ public:
     bfloat16 operator-(bfloat16 rhs) const;
     bfloat16 operator*(bfloat16 rhs) const;
     bfloat16 operator/(bfloat16 rhs) const;
+    uint16_t get_data();
 
 private:
     uint16_t from_float(float val);

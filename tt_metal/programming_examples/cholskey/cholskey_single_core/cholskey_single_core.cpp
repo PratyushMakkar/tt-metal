@@ -212,7 +212,7 @@ void golden_matmul(
 // of computation on the accelerator.
 void cholesky_single_core(
     const std::vector<bfloat16>& a,
-    const std::vector<bfloat16>& b,
+    const std::vector<uint16_t>& b,
     std::vector<bfloat16>& output,
     bool bcast_batch,
     uint32_t M,
@@ -244,7 +244,7 @@ void cholesky_single_core(
         .page_size = single_tile_size, .buffer_type = tt_metal::BufferType::DRAM};
 
     distributed::ReplicatedBufferConfig buffer_config_A{.size = sizeof(bfloat16) * a.size()};
-    distributed::ReplicatedBufferConfig buffer_config_B{.size = sizeof(bfloat16) * b.size()};
+    distributed::ReplicatedBufferConfig buffer_config_B{.size = sizeof(uint16_t) * b.size()};
     distributed::ReplicatedBufferConfig buffer_config_C{.size = sizeof(bfloat16) * output.size()};
 
     auto src0_dram_buffer = distributed::MeshBuffer::create(buffer_config_A, dram_config, mesh_device.get());
@@ -256,6 +256,7 @@ void cholesky_single_core(
     // the compute kernel is using the other tile). This number can be adjusted based on the use case. But geberally
     // diminishing returns observed after several tiles.
     tt::DataFormat cb_data_format = tt::DataFormat::Float16_b;
+    tt::DataFormat cb1_data_format = tt::DataFormat::UInt16;
     MathFidelity math_fidelity = MathFidelity::HiFi4;
     uint32_t src0_cb_index = CBIndex::c_0;
     uint32_t num_input_tiles = 2;
@@ -266,7 +267,7 @@ void cholesky_single_core(
 
     uint32_t src1_cb_index = CBIndex::c_1;
     CircularBufferConfig cb_src1_config =
-        CircularBufferConfig(num_input_tiles * single_tile_size, {{src1_cb_index, cb_data_format}})
+        CircularBufferConfig(num_input_tiles * single_tile_size, {{src1_cb_index, cb1_data_format}})
             .set_page_size(src1_cb_index, single_tile_size);
     tt_metal::CreateCircularBuffer(program, core, cb_src1_config);
 
@@ -329,6 +330,7 @@ void cholesky_single_core(
 
     // Upload the input data to the DRAM buffers, execute the kernels, wait for the result to be read into the output
     // buffer
+    
     distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, a, false);
     distributed::EnqueueWriteMeshBuffer(cq, src1_dram_buffer, b, false);
     distributed::AddProgramToMeshWorkload(workload, std::move(program), device_range);
@@ -376,7 +378,7 @@ int main() {
         std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
 
         // parameters for the matrix multiplication
-        constexpr uint32_t MASK_COUNT = 1;
+        constexpr uint32_t MASK_COUNT = 2;
         constexpr uint32_t M = TILE_HEIGHT;  // user-defined
         constexpr uint32_t N = TILE_WIDTH;  // user-defined
         constexpr uint32_t K = TILE_HEIGHT;  // user-defined
@@ -389,17 +391,21 @@ int main() {
         std::mt19937 rng(std::random_device{}());
         std::uniform_real_distribution<float> dist(1.0f, 10.0f);
         std::vector<bfloat16> src0_vec(M * K);
-        std::vector<bfloat16> src1_vec(MASK_COUNT * TILE_HEIGHT * TILE_WIDTH);
+        std::vector<uint16_t> src1_vec(MASK_COUNT * TILE_HEIGHT * TILE_WIDTH);
 
         for (bfloat16& v : src0_vec) {
             v = bfloat16(dist(rng));
         }
 
         size_t idx = 0;
-        for (bfloat16& v : src1_vec) {
-            v = bfloat16(0.0f);
+        for (uint16_t& v : src1_vec) {
+            v = 0;
         }
-        src1_vec[0] = bfloat16(1.0f);
+        src1_vec[0] = 0xFFFF;
+
+        for (size_t i = 0; i < TILE_WIDTH; i++) {
+            src1_vec[(TILE_HEIGHT * TILE_WIDTH)+ i] = static_cast<uint16_t>(0xFFFF);
+        }
 
         // Golden Matmul running on CPU so we can compare later
         std::vector<bfloat16> golden_vec(TILE_HEIGHT * TILE_WIDTH, 0);

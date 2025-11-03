@@ -10,6 +10,7 @@
 #include "compute_kernel_api/tile_move_copy.h"
 
 #include "compute_kernel_api/matmul.h"
+#include "compute_kernel_api/transpose_wh.h"
 #include "compute_kernel_api/binary_bitwise_sfpu.h"
 #include "compute_kernel_api/eltwise_unary/clamp.h"
 #include "compute_kernel_api/eltwise_unary/sqrt.h"
@@ -30,25 +31,27 @@ ALWI void cholskey(const tt::CBIndex chol_cb, const tt::CBIndex mask_cb, const t
     constexpr uint32_t DIM = 32;
     for (uint32_t i = 0; i < DIM; ++i) {
         cholskey_subroutine(chol_cb, mask_cb, output_cb);
-        //cholskey_matmul(chol_cb, mask_cb, output_cb);
     }
 }
 
 ALWI void cholskey_subroutine(const tt::CBIndex chol_cb, const tt::CBIndex mask_cb, const tt::CBIndex output_cb) {
-    constexpr uint32_t TILE_DIM = 32;
     constexpr uint32_t CHOL_DEST_IDX = 0;
     constexpr uint32_t SCRATCH_DEST_IDX = 1;
     constexpr uint32_t SCRATCH_DEST1_IDX = 2;
     constexpr uint32_t MASK_DEST_IDX = 3;
 
-    // Wait for matrix inside chol_cb
+    constexpr uint32_t TRANSPOSE_FLAG = 1;
 
+    constexpr uint32_t interm_cb_index = tt::CBIndex::c_2;
+
+    // Wait for matrix inside chol_cb
     tile_regs_acquire();
 
     unary_op_init_common(chol_cb, output_cb);
     copy_tile_to_dst_init_short(chol_cb);
     cb_wait_front(chol_cb, 1);
     copy_tile(chol_cb, 0, CHOL_DEST_IDX);
+    cb_pop_front(chol_cb, 1);
 
     copy_tile_to_dst_init_short(mask_cb);
     cb_wait_front(mask_cb, 2);
@@ -71,7 +74,7 @@ ALWI void cholskey_subroutine(const tt::CBIndex chol_cb, const tt::CBIndex mask_
     div_binary_tile_init();
     div_binary_tile(CHOL_DEST_IDX, SCRATCH_DEST_IDX, SCRATCH_DEST_IDX);
 
-    unary_op_init_common(mask_cb, output_cb);
+    unary_op_init_common(chol_cb, chol_cb);
     transpose_wh_dest_init_short();
     transpose_wh_dest(SCRATCH_DEST_IDX);
 
@@ -81,14 +84,68 @@ ALWI void cholskey_subroutine(const tt::CBIndex chol_cb, const tt::CBIndex mask_
 
     tile_regs_commit();
 
-    // ------ PACKER THREAD -------- //
+// ------ PACKER THREAD -------- //
+    tile_regs_wait();
+
+    cb_reserve_back(interm_cb_index, 2);
+    pack_tile(SCRATCH_DEST_IDX, interm_cb_index, 0);
+    pack_tile(SCRATCH_DEST_IDX, interm_cb_index, 1);
+    cb_push_back(interm_cb_index, 2);
+
+    tile_regs_release();
+// ------ END PACKER THREAD -------- //
+
+// ------ MATH THREAD ------- //
+    tile_regs_acquire();
+
+    cb_wait_front(interm_cb_index, 2);
+
+    unary_op_init_common(interm_cb_index, interm_cb_index);
+
+    transpose_wh_init(interm_cb_index, interm_cb_index);
+    transpose_wh_tile(interm_cb_index, 0, SCRATCH_DEST_IDX);
+    
+    copy_tile_to_dst_init_short(interm_cb_index);
+    copy_tile(interm_cb_index, 1, SCRATCH_DEST1_IDX);
+
+    cb_pop_front(interm_cb_index, 2);
+
+    tile_regs_commit();
+// ------ END MATH THREAD ------- //
+
+// ------ PACKER THREAD -------- //
+    tile_regs_wait();
+
+    cb_reserve_back(interm_cb_index, 2);
+    pack_tile(SCRATCH_DEST_IDX, interm_cb_index);
+    pack_tile(SCRATCH_DEST1_IDX, interm_cb_index);
+    cb_push_back(interm_cb_index, 2);
+
+    tile_regs_release();
+// ------ END PACKER THREAD -------- //
+
+// ------ MATH THREAD ------- //
+    tile_regs_acquire();
+
+    mm_init(interm_cb_index, interm_cb_index, output_cb);
+
+    cb_wait_front(interm_cb_index, 2); 
+    mm_init(interm_cb_index, interm_cb_index, output_cb);
+    matmul_tiles(interm_cb_index, interm_cb_index, 0, 1, CHOL_DEST_IDX, false);
+    cb_pop_front(interm_cb_index, 2);
+
+    tile_regs_commit();
+// ------ END MATH THREAD ------- //
+
+// ------ PACKER THREAD -------- //
     tile_regs_wait();
 
     cb_reserve_back(output_cb, 1);
-    pack_tile(SCRATCH_DEST_IDX, output_cb);
+    pack_tile(CHOL_DEST_IDX, output_cb);
     cb_push_back(output_cb, 1);
 
     tile_regs_release();
+// ------ END PACKER THREAD -------- //
 }
 
 namespace NAMESPACE {
@@ -132,6 +189,7 @@ void MAIN {
     constexpr uint32_t DIM = 32;
 
     cholskey_subroutine(cb_in0, cb_in1, cb_out);
+    //cholskey_matmul(cb_out, cb_in1, cb_out);
 }
 
 }  // namespace NAMESPACE

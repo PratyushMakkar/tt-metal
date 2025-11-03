@@ -265,6 +265,12 @@ void cholesky_single_core(
             .set_page_size(src0_cb_index, single_tile_size);
     tt_metal::CreateCircularBuffer(program, core, cb_src0_config);
 
+    uint32_t interm_cb_index = CBIndex::c_2;
+    CircularBufferConfig cb_interm_config =
+        CircularBufferConfig(2 * single_tile_size, {{interm_cb_index, cb_data_format}})
+          .set_page_size(interm_cb_index, single_tile_size);
+    tt_metal::CreateCircularBuffer(program, core, cb_interm_config);
+
     uint32_t src1_cb_index = CBIndex::c_1;
     CircularBufferConfig cb_src1_config =
         CircularBufferConfig(num_input_tiles * single_tile_size, {{src1_cb_index, cb1_data_format}})

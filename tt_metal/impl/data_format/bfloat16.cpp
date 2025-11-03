@@ -359,10 +359,6 @@ bool is_close(float a, float b, float rtol, float atol) {
     return result;
 }
 
-uint16_t bfloat16::get_data() {
-    return uint16_data;
-}
-
 bool packed_uint32_t_vector_comparison(
     const std::vector<uint32_t>& vec_a,
     const std::vector<uint32_t>& vec_b,

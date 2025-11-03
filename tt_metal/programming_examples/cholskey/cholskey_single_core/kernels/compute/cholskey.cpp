@@ -24,25 +24,36 @@
 
 using std::uint32_t;
 
-ALWI void cholskey_subroutine(const tt::CBIndex chol_cb, const tt::CBIndex mask_cb, const tt::CBIndex output_cb);
+ALWI void cholskey_subroutine(
+    const tt::CBIndex chol_cb, 
+    const tt::CBIndex mask_cb, 
+    const tt::CBIndex output_cb, 
+    const tt::CBIndex interm_cb_index,
+    const bool is_last
+);
+
 ALWI void cholskey(const tt::CBIndex chol_cb, const tt::CBIndex mask_cb, const tt::CBIndex output_cb);
 
 ALWI void cholskey(const tt::CBIndex chol_cb, const tt::CBIndex mask_cb, const tt::CBIndex output_cb) {
     constexpr uint32_t DIM = 32;
-    for (uint32_t i = 0; i < DIM; ++i) {
-        cholskey_subroutine(chol_cb, mask_cb, output_cb);
+    for (uint32_t i = 0; i < DIM - 1; ++i) {
+        //cholskey_subroutine(chol_cb, mask_cb, output_cb);
     }
+    //cholskey_subroutine(chol_cb, mask_cb, output_cb, true);
 }
 
-ALWI void cholskey_subroutine(const tt::CBIndex chol_cb, const tt::CBIndex mask_cb, const tt::CBIndex output_cb) {
+ALWI void cholskey_subroutine (
+    const tt::CBIndex chol_cb, 
+    const tt::CBIndex mask_cb, 
+    const tt::CBIndex output_cb, 
+    const tt::CBIndex interm_cb_index = tt::CBIndex::c_2,
+    const bool is_last = false
+) {
+
     constexpr uint32_t CHOL_DEST_IDX = 0;
     constexpr uint32_t SCRATCH_DEST_IDX = 1;
     constexpr uint32_t SCRATCH_DEST1_IDX = 2;
     constexpr uint32_t MASK_DEST_IDX = 3;
-
-    constexpr uint32_t TRANSPOSE_FLAG = 1;
-
-    constexpr uint32_t interm_cb_index = tt::CBIndex::c_2;
 
     // Wait for matrix inside chol_cb
     tile_regs_acquire();
@@ -94,9 +105,7 @@ ALWI void cholskey_subroutine(const tt::CBIndex chol_cb, const tt::CBIndex mask_
     tile_regs_release();
 // ------ END PACKER THREAD -------- //
 
-// ------------------------------------ TRANSPOSE Phase --------------------- //
-
-// ------ MATH THREAD ------- //
+// ------------------------------------ TRANSPOSE MATH Phase -------------------------------- //
     tile_regs_acquire();
     cb_wait_front(interm_cb_index, 2);
 
@@ -123,8 +132,7 @@ ALWI void cholskey_subroutine(const tt::CBIndex chol_cb, const tt::CBIndex mask_
     tile_regs_release();
 // ------ END PACKER THREAD -------- //
 
-// ------------------------------------ MATMUL Phase ---------------------------------- //
-// ------ MATH THREAD ------- //
+// ------------------------------------ MATMUL MATH Phase ---------------------------------- //
     tile_regs_acquire();
     cb_wait_front(interm_cb_index, 2); 
 
@@ -171,7 +179,6 @@ ALWI void cholskey_subroutine(const tt::CBIndex chol_cb, const tt::CBIndex mask_
 
     tile_regs_release();
 // ------ END PACKER THREAD -------- //
-
 }
 
 namespace NAMESPACE {

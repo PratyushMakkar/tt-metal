@@ -384,7 +384,7 @@ int main() {
         std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
 
         // parameters for the matrix multiplication
-        constexpr uint32_t MASK_COUNT = 2;
+        constexpr uint32_t MASK_COUNT = 3;
         constexpr uint32_t M = TILE_HEIGHT;  // user-defined
         constexpr uint32_t N = TILE_WIDTH;  // user-defined
         constexpr uint32_t K = TILE_HEIGHT;  // user-defined
@@ -411,6 +411,13 @@ int main() {
 
         for (size_t i = 0; i < TILE_WIDTH; i++) {
             src1_vec[(TILE_HEIGHT * TILE_WIDTH)+ i] = static_cast<uint16_t>(0xFFFF);
+        }
+
+        for (size_t i = 0; i < TILE_HEIGHT * TILE_WIDTH; i++) {
+            src1_vec[(2 * TILE_HEIGHT * TILE_WIDTH)+ (i)] = bfloat16(0.0f);
+            if (i % TILE_HEIGHT != 0) {
+                src1_vec[(2 * TILE_HEIGHT * TILE_WIDTH)+ (i)] = static_cast<uint16_t>(0xFFFF);
+            }
         }
 
         // Golden Matmul running on CPU so we can compare later
@@ -453,7 +460,6 @@ int main() {
             std::cout << float(src0_vec[32*i]) << std::endl;
         }
         
-
         float pearson = check_bfloat16_vector_pcc(golden_vec, result_vec);
         fmt::print("Metalium vs Golden -- PCC = {}\n", pearson);
         TT_FATAL(pearson > 0.97, "PCC not high enough. Result PCC: {}, Expected PCC: 0.97", pearson);

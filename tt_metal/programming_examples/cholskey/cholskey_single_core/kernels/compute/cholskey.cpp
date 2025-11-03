@@ -51,7 +51,6 @@ ALWI void cholskey_subroutine(const tt::CBIndex chol_cb, const tt::CBIndex mask_
     copy_tile_to_dst_init_short(chol_cb);
     cb_wait_front(chol_cb, 1);
     copy_tile(chol_cb, 0, CHOL_DEST_IDX);
-    cb_pop_front(chol_cb, 1);
 
     copy_tile_to_dst_init_short(mask_cb);
     cb_wait_front(mask_cb, 2);
@@ -95,21 +94,21 @@ ALWI void cholskey_subroutine(const tt::CBIndex chol_cb, const tt::CBIndex mask_
     tile_regs_release();
 // ------ END PACKER THREAD -------- //
 
+// ------------------------------------ TRANSPOSE Phase --------------------- //
+
 // ------ MATH THREAD ------- //
     tile_regs_acquire();
-
     cb_wait_front(interm_cb_index, 2);
 
     unary_op_init_common(interm_cb_index, interm_cb_index);
 
     transpose_wh_init(interm_cb_index, interm_cb_index);
     transpose_wh_tile(interm_cb_index, 0, SCRATCH_DEST_IDX);
-    
+
     copy_tile_to_dst_init_short(interm_cb_index);
     copy_tile(interm_cb_index, 1, SCRATCH_DEST1_IDX);
 
     cb_pop_front(interm_cb_index, 2);
-
     tile_regs_commit();
 // ------ END MATH THREAD ------- //
 
@@ -124,16 +123,42 @@ ALWI void cholskey_subroutine(const tt::CBIndex chol_cb, const tt::CBIndex mask_
     tile_regs_release();
 // ------ END PACKER THREAD -------- //
 
+// ------------------------------------ MATMUL Phase ---------------------------------- //
 // ------ MATH THREAD ------- //
     tile_regs_acquire();
-
-    mm_init(interm_cb_index, interm_cb_index, output_cb);
-
     cb_wait_front(interm_cb_index, 2); 
-    mm_init(interm_cb_index, interm_cb_index, output_cb);
-    matmul_tiles(interm_cb_index, interm_cb_index, 0, 1, CHOL_DEST_IDX, false);
-    cb_pop_front(interm_cb_index, 2);
 
+    mm_init(interm_cb_index, interm_cb_index, output_cb);
+    matmul_tiles(interm_cb_index, interm_cb_index, 0, 1, SCRATCH_DEST_IDX, false);
+
+    // Final Addition
+    unary_op_init_common(chol_cb, output_cb);
+    copy_tile_init(chol_cb);
+    copy_tile(chol_cb, 0, CHOL_DEST_IDX);
+
+    binary_op_init_common(chol_cb, interm_cb_index, interm_cb_index);  // Unpack, Math, Pack
+    sub_binary_tile_init();
+    sub_binary_tile(CHOL_DEST_IDX, SCRATCH_DEST_IDX, SCRATCH_DEST_IDX);
+
+    cb_wait_front(mask_cb, 1);
+    unary_op_init_common(mask_cb, mask_cb);
+    copy_tile_init(mask_cb);
+    copy_tile(mask_cb, 0, MASK_DEST_IDX);
+    cb_pop_front(mask_cb, 1);
+
+    binary_op_init_common(interm_cb_index, mask_cb, interm_cb_index);  // Unpack, Math, 
+    binary_bitwise_tile_init();
+    bitwise_and_uint16_binary_tile(SCRATCH_DEST_IDX, MASK_DEST_IDX, SCRATCH_DEST_IDX);
+    
+    unary_op_init_common(interm_cb_index, interm_cb_index);
+    copy_tile_init(interm_cb_index);
+    copy_tile(interm_cb_index, 0, SCRATCH_DEST1_IDX);
+
+    binary_op_init_common(interm_cb_index, interm_cb_index, interm_cb_index);  // Unpack, Math, Pack
+    sub_binary_tile_init();
+    sub_binary_tile(SCRATCH_DEST1_IDX, SCRATCH_DEST_IDX, SCRATCH_DEST_IDX);
+
+    cb_pop_front(interm_cb_index, 2);
     tile_regs_commit();
 // ------ END MATH THREAD ------- //
 
@@ -141,11 +166,12 @@ ALWI void cholskey_subroutine(const tt::CBIndex chol_cb, const tt::CBIndex mask_
     tile_regs_wait();
 
     cb_reserve_back(output_cb, 1);
-    pack_tile(CHOL_DEST_IDX, output_cb);
+    pack_tile(SCRATCH_DEST_IDX, output_cb);
     cb_push_back(output_cb, 1);
 
     tile_regs_release();
 // ------ END PACKER THREAD -------- //
+
 }
 
 namespace NAMESPACE {

@@ -158,6 +158,10 @@ std::vector<std::uint32_t> create_random_vector_of_bfloat16(
     return vec;
 }
 
+uint16_t bfloat16::get_data() {
+    return uint16_data;
+}
+
 std::vector<std::uint32_t> create_random_vector_of_bfloat16_1_1(size_t num_bytes, int seed) {
     return create_random_vector_of_bfloat16(num_bytes, 2.0f, seed, -1.0f);  // -1.0..1.0
 }

@@ -2,8 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <stdint.h>
-#include "dataflow_api.h"
+#include <cstdint>
 
 #include "debug/dprint.h"
 
@@ -44,6 +43,7 @@ void kernel_main() {
     for (uint32_t mask_idx = 0; mask_idx < NUM_MASKS; mask_idx++) {                                          // Read B's tile at (kt, nt)
         uint32_t b_tile_index = mask_idx;  // B is KN, so we stride by Nt
         cb_reserve_back(cb_id_in1, 1);
+        DPRINT << "Writing idx " << static_cast<int>(b_tile_index) << ENDL();
         uint32_t l1_write_addr_in1 = get_write_ptr(cb_id_in1);
         noc_async_read_tile(b_tile_index, s1, l1_write_addr_in1);
         noc_async_read_barrier();

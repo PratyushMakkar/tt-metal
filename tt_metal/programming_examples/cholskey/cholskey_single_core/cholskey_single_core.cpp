@@ -205,12 +205,18 @@ void golden_matmul(
     }
 }
 
+
+template<typename T> 
+inline void push_back_tile(std::vector<T> &src_vec, const std::vector<T> &untiled_data) {
+    src_vec.insert(src_vec.end(), untiled_data.begin(), untiled_data.end());
+}
+
 // Matrix multiplication using the accelerator.
 // Input a and b as well as output are vectors of bfloat16. But in the tiled layout.
 // The input a is of size MxK, input b is of size KxN, and the output c is of size MxN.
 // For this function, M, N and N must be divisible by TILE_HEIGHT and TILE_WIDTH respectively as that is the native unit
 // of computation on the accelerator.
-void cholesky_single_core(
+void cholesky_single_core (
     const std::vector<bfloat16>& a,
     const std::vector<uint16_t>& b,
     std::vector<bfloat16>& output,
@@ -236,7 +242,9 @@ void cholesky_single_core(
 
     // Create DRAM buffers for the input and output data.
     uint32_t single_tile_size = sizeof(bfloat16) * TILE_HEIGHT * TILE_WIDTH;
+    uint32_t single_tile_mask_size = sizeof(uint16_t) * TILE_HEIGHT * TILE_WIDTH;
 
+    assert(single_tile_mask_size == single_tile_size);
     // We allocate DRAM buffers for the input and output data (replicated per device across the mesh).
     // Setting page_size to single_tile_size is the most common configuration for memory buffers in Metalium
     // as it is generic, works for most cases and achieves good performance.
@@ -260,22 +268,29 @@ void cholesky_single_core(
     MathFidelity math_fidelity = MathFidelity::HiFi4;
     uint32_t src0_cb_index = CBIndex::c_0;
     uint32_t num_input_tiles = 2;
+    uint32_t num_interm_tiles = 2;
     CircularBufferConfig cb_src0_config =
         CircularBufferConfig(num_input_tiles * single_tile_size, {{src0_cb_index, cb_data_format}})
             .set_page_size(src0_cb_index, single_tile_size);
     tt_metal::CreateCircularBuffer(program, core, cb_src0_config);
 
+    uint32_t src1_cb_index = CBIndex::c_1;
+    CircularBufferConfig cb_src1_config =
+        CircularBufferConfig(4 * single_tile_size, {{src1_cb_index, cb1_data_format}})
+            .set_page_size(src1_cb_index, single_tile_mask_size);
+    tt_metal::CreateCircularBuffer(program, core, cb_src1_config);
+
     uint32_t interm_cb_index = CBIndex::c_2;
     CircularBufferConfig cb_interm_config =
-        CircularBufferConfig(2 * single_tile_size, {{interm_cb_index, cb_data_format}})
+        CircularBufferConfig(num_interm_tiles * single_tile_size, {{interm_cb_index, cb_data_format}})
           .set_page_size(interm_cb_index, single_tile_size);
     tt_metal::CreateCircularBuffer(program, core, cb_interm_config);
 
-    uint32_t src1_cb_index = CBIndex::c_1;
-    CircularBufferConfig cb_src1_config =
-        CircularBufferConfig(num_input_tiles * single_tile_size, {{src1_cb_index, cb1_data_format}})
-            .set_page_size(src1_cb_index, single_tile_size);
-    tt_metal::CreateCircularBuffer(program, core, cb_src1_config);
+    uint32_t interm_cb_chol_index = CBIndex::c_3;
+    CircularBufferConfig cb_interm_chol_config =
+        CircularBufferConfig(num_interm_tiles * single_tile_size, {{interm_cb_chol_index, cb_data_format}})
+          .set_page_size(interm_cb_chol_index, single_tile_size);
+    tt_metal::CreateCircularBuffer(program, core, cb_interm_chol_config);
 
     uint32_t output_cb_index = tt::CBIndex::c_16;
     uint32_t num_output_tiles = 2;
@@ -384,7 +399,8 @@ int main() {
         std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
 
         // parameters for the matrix multiplication
-        constexpr uint32_t MASK_COUNT = 3;
+        const uint32_t COL_COUNT = 4;
+        const uint32_t MASK_COUNT = COL_COUNT * 3U;
         constexpr uint32_t M = TILE_HEIGHT;  // user-defined
         constexpr uint32_t N = TILE_WIDTH;  // user-defined
         constexpr uint32_t K = TILE_HEIGHT;  // user-defined
@@ -397,17 +413,54 @@ int main() {
         std::mt19937 rng(std::random_device{}());
         std::uniform_real_distribution<float> dist(1.0f, 10.0f);
         std::vector<bfloat16> src0_vec(M * K);
-        std::vector<uint16_t> src1_vec(MASK_COUNT * TILE_HEIGHT * TILE_WIDTH);
+        std::vector<uint16_t> src1_vec{};
 
-        for (bfloat16& v : src0_vec) {
-            v = bfloat16(dist(rng));
+        const size_t MASK_ELEM_SIZE = MASK_COUNT * TILE_WIDTH * TILE_HEIGHT;
+
+        //for (bfloat16& v : src0_vec) {
+            //v = bfloat16(dist(rng));
+        //}
+        src0_vec[0] = bfloat16(4.0f);
+
+        src0_vec[TILE_WIDTH] = bfloat16(2.0f);
+        src0_vec[TILE_WIDTH + 1] = bfloat16(5.0f);
+
+        src0_vec[2*TILE_WIDTH] = bfloat16(2.0f);
+        src0_vec[2*TILE_WIDTH + 1] = bfloat16(2.0f);
+        src0_vec[2*TILE_WIDTH + 2] = bfloat16(5.25f);
+
+        src0_vec[3*TILE_WIDTH] = bfloat16(1.0f);
+        src0_vec[3*TILE_WIDTH + 1] = bfloat16(2.5f);
+        src0_vec[3*TILE_WIDTH + 2] = bfloat16(3.0f);
+        src0_vec[3*TILE_WIDTH + 3] = bfloat16(6.25f);
+
+
+        for (size_t col = 0; col < COL_COUNT; ++col) {
+            std::vector<uint16_t> untilized_data(TILE_WIDTH * TILE_HEIGHT);
+
+            untilized_data[col * TILE_WIDTH + col] = static_cast<uint16_t>(0xFFFF);
+            push_back_tile<uint16_t>(src1_vec, untilized_data);
+
+            for (size_t _it = col; _it < TILE_WIDTH; _it++) {
+                untilized_data[col * TILE_WIDTH + _it] = static_cast<uint16_t>(0xFFFF);
+            }
+            push_back_tile<uint16_t>(src1_vec, untilized_data);
+
+            std::fill(untilized_data.begin(), untilized_data.end(), 0xFFFF);
+            for (size_t _it = 0; _it < TILE_HEIGHT; _it++) {
+                untilized_data[_it * TILE_WIDTH + col] = 0;
+            }
+            push_back_tile<uint16_t>(src1_vec, untilized_data);
         }
 
+        assert(src1_vec.size() == MASK_ELEM_SIZE);
+        std::cout << "THE src value is" << src1_vec[0] << std::endl;
+        /*
         size_t idx = 0;
         for (uint16_t& v : src1_vec) {
             v = 0;
         }
-        src1_vec[0] = 0xFFFF;
+        src1_vec[0] = static_cast<uint16_t>(0xFFFF);
 
         for (size_t i = 0; i < TILE_WIDTH; i++) {
             src1_vec[(TILE_HEIGHT * TILE_WIDTH)+ i] = static_cast<uint16_t>(0xFFFF);
@@ -419,7 +472,20 @@ int main() {
                 src1_vec[(2 * TILE_HEIGHT * TILE_WIDTH)+ (i)] = static_cast<uint16_t>(0xFFFF);
             }
         }
+        
+        src1_vec[TILE_WIDTH + 1] = static_cast<uint16_t>(0xFFFF);
 
+        for (size_t i = 0; i < TILE_WIDTH; i++) {
+            src1_vec[(TILE_HEIGHT * TILE_WIDTH)+ i] = static_cast<uint16_t>(0xFFFF);
+        }
+
+        for (size_t i = 0; i < TILE_HEIGHT * TILE_WIDTH; i++) {
+            src1_vec[(2 * TILE_HEIGHT * TILE_WIDTH)+ (i)] = bfloat16(0.0f);
+            if (i % TILE_HEIGHT != 0) {
+                src1_vec[(2 * TILE_HEIGHT * TILE_WIDTH)+ (i)] = static_cast<uint16_t>(0xFFFF);
+            }
+        }
+        */
         // Golden Matmul running on CPU so we can compare later
         std::vector<bfloat16> golden_vec(TILE_HEIGHT * TILE_WIDTH, 0);
 
@@ -447,9 +513,9 @@ int main() {
         // Calculate the Pearson correlation coefficient (PCC) between the golden vector and the result vector
         // This is a measure of how similar the two vectors are.
         // A PCC close to 1 indicates that the two vectors are very similar.
-        idx = 0;
+        int idx = 0;
         for (auto& src : result_vec) {
-            if (idx < 2 * TILE_WIDTH)
+            if (idx < 4 * TILE_WIDTH)
                 std::cout << float(src) << std::endl;
             ++idx;
         }

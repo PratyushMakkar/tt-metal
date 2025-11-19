@@ -26,7 +26,7 @@ void kernel_main() {
 
     // Loop through the dimensions of the matrices. Read them and push to the circular buffers.
     // Dimension names are called M, N and K. `t` in `mt` means tile.
-    for (uint32_t mt = 0; mt < 2; mt++) {                                          // Read A's tile at (mt, kt)
+    for (uint32_t mt = 0; mt < 3; mt++) {                                          // Read A's tile at (mt, kt)
         uint32_t a_tile_index = mt;  // A is MK, so we stride by Kt
         cb_reserve_back(cb_id_in0, 1);
         uint32_t l1_write_addr_in0 = get_write_ptr(cb_id_in0);

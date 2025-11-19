@@ -243,45 +243,70 @@ void MAIN {
     binary_bitwise_tile_init();
     bitwise_and_uint16_binary_tile(0, 1, 0);
 
-    unary_op_init_common(0, cb_out);
-    cumsum_tile_init();
-    cumsum_tile(0, true);
-
-    cb_wait_front(cb_in0, 1);
-
     tile_regs_commit();
 // ------------------------------------ END MATH Phase -------------------------------- //
 
 // ------ PACKER THREAD -------- //
     tile_regs_wait();
 
-    cb_reserve_back(cb_interm, 2);
-    pack_tile(0, cb_interm);  // Pack Cumsum
+    cb_reserve_back(cb_interm, 3);
+    pack_tile(0, cb_interm);  // Pack diagonal masked 
     pack_tile(1, cb_interm); // Pack A
-    cb_push_back(cb_interm, 2);
-
-    cb_reserve_back(cb_out, 1);
-    pack_tile(0, cb_out);
-    cb_push_back(cb_out, 1);
+    pack_tile(2, cb_interm);
+    cb_push_back(cb_interm, 3);
 
     tile_regs_release();
 // ------ END PACKER THREAD -------- //
 
 // ------------------------------------ MATH Phase -------------------------------- //
-    
-    //matmul_tiles(cb_interm, cb_in0, 0, 1, 0, false);
+    tile_regs_acquire();
 
-//     tile_regs_commit();
+    cb_wait_front(cb_interm, 3);
+
+    // Creating common divisir
+    cb_wait_front(cb_in0, 1);
+    mm_init(cb_in0, cb_interm, cb_out);
+    matmul_tiles(cb_in0, cb_interm, 0, 0, 0, false);
+    cb_pop_front(cb_in0, 1);
+
+    // Creating A within Ax=B
+    unary_op_init_common(cb_interm, cb_interm);
+    copy_tile_to_dst_init_short(cb_interm);
+    copy_tile(cb_interm, 1, 1);
+    
+    binary_op_init_common(cb_interm, cb_in0, cb_out);
+    div_binary_tile_init();
+    div_binary_tile(1, 0, 1);
+
+    // Creating B within Ax=B
+    cb_wait_front(cb_in0, 1);
+    unary_op_init_common(cb_in0, cb_in0);
+    copy_tile_to_dst_init_short(cb_in0);
+    copy_tile(cb_in0, 0, 2);
+    
+    binary_op_init_common(cb_in0, cb_in0, cb_out);
+    div_binary_tile_init();
+    div_binary_tile(2, 0, 2);
+    cb_pop_front(cb_in0, 1);
+
+    cb_pop_front(cb_interm, 3);
+    tile_regs_commit();
 // // ------------------------------------ END MATH Phase -------------------------------- //
 
 // // ------ PACKER THREAD -------- //
-//     tile_regs_wait();
+    tile_regs_wait();
 
-//     cb_reserve_back(cb_out, 1);
-//     pack_tile(0, cb_out);
-//     cb_push_back(cb_out, 1);
+    cb_reserve_back(cb_interm, 3);
+    pack_tile(1, cb_interm); // Pack A
+    pack_tile(2, cb_interm); // Pack B
+    pack_tile(3, cb_interm);  // Pack X (currently 0)
+    cb_push_back(cb_interm, 3);
 
-//     tile_regs_release();
+    cb_reserve_back(cb_out, 1);
+    pack_tile(1, cb_out);
+    cb_push_back(cb_out, 1);
+
+    tile_regs_release();
 // // ------ END PACKER THREAD -------- //
 
 }

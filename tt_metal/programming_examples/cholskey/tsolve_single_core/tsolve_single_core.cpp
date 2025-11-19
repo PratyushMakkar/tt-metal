@@ -288,7 +288,7 @@ void cholesky_single_core (
 
     uint32_t interm_cb_chol_index = CBIndex::c_3;
     CircularBufferConfig cb_interm_chol_config =
-        CircularBufferConfig(num_interm_tiles * single_tile_size, {{interm_cb_chol_index, cb_data_format}})
+        CircularBufferConfig(num_input_tiles * single_tile_size, {{interm_cb_chol_index, cb_data_format}})
           .set_page_size(interm_cb_chol_index, single_tile_size);
     tt_metal::CreateCircularBuffer(program, core, cb_interm_chol_config);
 
@@ -399,7 +399,7 @@ int main() {
 
         // parameters for the matrix multiplication
         const uint32_t MASK_COUNT = 1U;
-        const uint32_t SRC0_SIZE = 2U;
+        const uint32_t SRC0_SIZE = 3U;
         constexpr uint32_t M = TILE_HEIGHT;  // user-defined
         constexpr uint32_t N = TILE_WIDTH;  // user-defined
         constexpr uint32_t K = TILE_HEIGHT;  // user-defined
@@ -416,10 +416,9 @@ int main() {
 
         const size_t MASK_ELEM_SIZE = MASK_COUNT * TILE_WIDTH * TILE_HEIGHT;
 
-        src0_vec[0] = bfloat16(5.0f);
-        src0_vec[TILE_WIDTH] = bfloat16(16.0f);
-        src0_vec[TILE_WIDTH + 1] = bfloat16(7.0f);
-        src0_vec[2*TILE_WIDTH + 2] = bfloat16(9.0f);
+        for (size_t i = 0; i < TILE_WIDTH; i++) {
+            src0_vec[i * TILE_WIDTH + i] = bfloat16(static_cast<float>(2*i + 1));
+        }
         
         src1_vec.resize(TILE_WIDTH * TILE_HEIGHT);
         for (size_t _it = 0; _it < 32; _it++) {
@@ -430,6 +429,12 @@ int main() {
         std::vector<bfloat16> identity_tile(TILE_HEIGHT *  TILE_WIDTH);
         for (int i = 0; i < identity_tile.size(); i++) {
             src0_vec.push_back(bfloat16(1.0f));
+        }
+
+        for (size_t i = 0; i < TILE_HEIGHT; i++) {
+            for (size_t j = 0; j < TILE_WIDTH; j++) {
+                src0_vec.push_back(bfloat16(static_cast<float>(2 * (2 * j + 1))));
+            }
         }
         //push_back_tile(src0_vec, identity_tile);
 

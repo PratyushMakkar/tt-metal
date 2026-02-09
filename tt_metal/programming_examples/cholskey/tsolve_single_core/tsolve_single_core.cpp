@@ -28,6 +28,8 @@ using namespace tt::tt_metal;
 #define OVERRIDE_KERNEL_PREFIX ""
 #endif
 
+#define TSOLVE_DEBUG 0
+
 static std::string name = "CHOLSKEY";
 
 template<typename T> 
@@ -39,172 +41,20 @@ std::vector<std::vector<T>> matmul_diag (const std::vector<std::vector<T>>& matA
 template<typename T> 
 std::vector<std::vector<T>> matmul_triangular_solve (std::vector<std::vector<T>> A, std::vector<std::vector<T>> B);
 
-template<typename T>
-std::vector<std::vector<T>> matmul_triangular_solve (std::vector<std::vector<T>> A, std::vector<std::vector<T>> B) 
+float compute_relative_error (
+    std::vector<bfloat16> golden_vec, 
+    std::vector<bfloat16> result_vec,
+    size_t MAX_COUNT
+) 
 {
-    const size_t DIM = A.size();
-
-    for (size_t i = 0; i < DIM; ++i) {
-        const T diag_value = A[i][i];
-
-        // Normalize the diagonal to 1. This is an O(1) mask computation.
-        for (size_t j = 0; j < DIM; ++j) {
-            A[j][i] /= diag_value;
-            B[j][i] /= diag_value;
-        }
+    float max_dev(0.0f);
+    for (size_t id = 0; id < golden_vec.size() && id < MAX_COUNT; id++) {
+        float dev = static_cast<float>(result_vec[id]) - static_cast<float>(golden_vec[id]);
+        float relative_error = std::abs(dev)/static_cast<float>(golden_vec[id]);
+        max_dev = std::max(max_dev, relative_error);
     }
-
-    pretty_print_mat<T>(A, "A");
-    pretty_print_mat<T>(B, "B");
-
-    std::vector<std::vector<T>> X;
-    X.resize(DIM);
-    for (auto& col : X) {
-        col.resize(DIM);
-    }
-
-    for (size_t i = 0; i < DIM; ++i) {
-        // Matmul operations
-        const std::vector<std::vector<T>> interm = matmul_diag(A, X);
-        
-        // This is a row-wise subtraction and requires a mask
-        for (size_t j = 0; j < DIM; ++j) {
-            X[j][i] = B[j][i] - interm[j][i];
-        }
-        pretty_print_mat<T>(X, "X");
-    }
-
-    return X;
+    return max_dev;
 }
-
-template<typename T> 
-void matmul_cholskey(std::vector<std::vector<T>>& mat) {
-    const size_t DIM = mat.size();
-    
-    for (size_t col = 0; col < DIM; ++col) {
-        std::vector<T>& col_vector = mat[col];
-
-        // This is a mask generation + Elemwise Division
-        T col_sqrt = static_cast<T>(
-                std::sqrt(static_cast<float>(col_vector[col])));
-        for (size_t row = col; row < DIM; row++) {
-            col_vector[row] /= col_sqrt;
-        }
-
-        // This sequence maps to a sequence of Mask operation 
-        std::vector<std::vector<T>> col_matrix = {};
-        std::vector<std::vector<T>> col_matrix_transpose = {};
-
-        col_matrix.resize(DIM);
-        col_matrix_transpose.resize(DIM);
-
-        for (size_t i = 0; i < DIM; i++) {
-            col_matrix[i].resize(DIM);
-            col_matrix_transpose[i].resize(DIM);
-        }
-
-        for (size_t i = col; i < DIM; i++) {
-            col_matrix[col][i] = col_vector[i];
-            col_matrix_transpose[i][col] = col_vector[i];
-        }
-        
-        // Maps to matmuls
-        std::vector<std::vector<T>> mat_product = matmul_diag<T>(col_matrix, col_matrix_transpose);
-
-        // This is simply a SUBTRACTION operation inside the kernrls
-        for (size_t i = col + 1; i < DIM; i++) {
-            for (size_t j = col + 1; j < DIM; ++j) {
-                mat[i][j] -= mat_product[i][j];
-            }
-        }
-    }   
-}
-
-template<typename T> std::vector<std::vector<T>> 
-matmul_diag (const std::vector<std::vector<T>>& matA,
-    const std::vector<std::vector<T>>& matB) 
-{
-    std::vector<std::vector<T>> result = {};
-    result.resize(matA.size());
-    for (size_t i = 0; i < result.size(); i++) {
-        result[i].resize(matA[i].size());
-    }
-
-    for (size_t col = 0; col < matA.size(); ++col) {
-        for (size_t row = 0; row < matA.size(); ++row) {
-            for (size_t i = 0; i < matA.size(); ++i) {
-                result[col][row] += matA[i][row] * matB[col][i];
-            }
-        }
-    }
-
-    return result;
-}
-
-template<typename T> 
-void pretty_print_mat(const std::vector<std::vector<T>>& mat, const std::string name) {
-    std::cout << "Printing Matrix : " << name << std::endl;
-    for (size_t row = 0; row < mat.size(); row++) {
-        for (size_t col = 0; col < mat.size(); col++) {
-            std::cout << static_cast<float>(mat[col][row]) << " ";
-        }
-        std::cout << std::endl;
-    } 
-}
-
-std::vector<std::vector<bfloat16>> 
-golden_cholskey_impl (const std::vector<std::vector<bfloat16>>& mat) 
-{      
-    std::vector<std::vector<bfloat16>> chol_mat = {};
-    
-    // Copying over the old matrix
-    chol_mat.resize(mat.size());
-    for (size_t col = 0; col < mat.size(); ++col) {
-        chol_mat[col] = mat[col];
-    }
-
-    for (size_t col = 0; col < chol_mat.size(); ++col) {
-        std::vector<bfloat16>& col_vector = chol_mat[col];
-        col_vector[0] = bfloat16(std::sqrt(static_cast<float>(col_vector[0])));
-        for (size_t elem = 1; elem < col_vector.size(); elem++) {
-            col_vector[elem] /= col_vector[0];
-        }
-
-        for (size_t col_vector = col+1; col_vector < chol_mat.size(); col_vector++) {
-            for (size_t row_vector = col_vector; row_vector < chol_mat.size(); row_vector++) {
-                chol_mat[col_vector][row_vector] -= 
-                    bfloat16(static_cast<float>(chol_mat[col][col_vector]) * static_cast<float>(chol_mat[col][row_vector]));
-            }
-        }
-    }
-    return chol_mat;
-}
-
-void golden_matmul(
-    const std::vector<bfloat16>& a,
-    const std::vector<bfloat16>& b,
-    std::vector<bfloat16>& output,
-    uint32_t M,
-    uint32_t N,
-    uint32_t K) {
-    std::vector<bfloat16> c_bf(M * N, 0);
-
-    for (int i = 0; i < M; i++) {
-        for (int j = 0; j < N; j++) {
-            std::uint32_t idx_c = j + (i * N);
-            std::uint32_t idx_a = i * K;
-            std::uint32_t idx_b = j;
-            float c_f = 0;
-            for (int k_m = 0; k_m < K; k_m++) {
-                c_f += static_cast<float>(a[idx_a]) * static_cast<float>(b[idx_b]);
-                idx_a += 1;
-                idx_b += N;
-            }
-            output.at(idx_c) = bfloat16(c_f);
-        }
-    }
-}
-
 
 template<typename T> 
 inline void push_back_tile(std::vector<T> &src_vec, const std::vector<T> &untiled_data) {
@@ -360,35 +210,6 @@ void cholesky_single_core (
 
 ///////////////////////////////////////
 
-int b_main() {
-    std::vector<std::vector<float>> matrix = {
-        {6, 15, 55},
-        {15, 55, 225},
-        {55, 225, 979}
-    };
-
-    std::vector<std::vector<float>> A = {
-        {2, 3, 1},
-        {0, 1, -2},
-        {0, 0, 1}
-    };
-
-    std::vector<std::vector<float>> B = {
-        {4, 1, 2},
-        {2, 3, 5},
-        {1, 0 , 4}
-    };
-    
-    std::string name_trsm = "TRSM KERNEL IMPLEMENTATION";
-    auto X = matmul_triangular_solve<float>(A, B);
-    pretty_print_mat<float>(X, name_trsm);
-
-    matmul_cholskey<float>(matrix);
-    pretty_print_mat<float>(matrix, name);
-
-    exit(0);
-}
-
 int main() {
     bool pass = true;
 
@@ -398,7 +219,8 @@ int main() {
         std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
 
         // parameters for the matrix multiplication
-        const uint32_t MASK_COUNT = 1U;
+        const uint32_t LOOP_COUNT = 32U;
+        const uint32_t MASK_COUNT = LOOP_COUNT + 1U;
         const uint32_t SRC0_SIZE = 3U;
         constexpr uint32_t M = TILE_HEIGHT;  // user-defined
         constexpr uint32_t N = TILE_WIDTH;  // user-defined
@@ -410,50 +232,71 @@ int main() {
 
         // input vectors with various ranges of values
         std::mt19937 rng(std::random_device{}());
-        std::uniform_real_distribution<float> dist(1.0f, 10.0f);
-        std::vector<bfloat16> src0_vec(M * K);
+        std::uniform_int_distribution<uint16_t> dist(1, 255);
+        std::vector<bfloat16> src0_vec{};
+        std::vector<bfloat16> X_vector(TILE_HEIGHT * TILE_WIDTH);
         std::vector<uint16_t> src1_vec{};
 
         const size_t MASK_ELEM_SIZE = MASK_COUNT * TILE_WIDTH * TILE_HEIGHT;
 
-        for (size_t i = 0; i < TILE_WIDTH; i++) {
-            src0_vec[i * TILE_WIDTH + i] = bfloat16(static_cast<float>(2*i + 1));
-        }
-        
-        src1_vec.resize(TILE_WIDTH * TILE_HEIGHT);
-        for (size_t _it = 0; _it < 32; _it++) {
-            src1_vec[_it + TILE_WIDTH * _it] = static_cast<uint16_t>(0xFFFF);
-        }
-        assert(src1_vec.size() == MASK_ELEM_SIZE);
+        // Push back the A tile
+        std::vector<bfloat16> A_tile(TILE_HEIGHT * TILE_WIDTH);
+        for (size_t i = 0; i < TILE_HEIGHT; i++) {
+            const uint8_t diagonal = dist(rng) & 0x0F;
 
+            for (size_t j = 0; j < i; j++) {
+                A_tile[i * TILE_WIDTH + j] = bfloat16((dist(rng) & 0x0F) * diagonal);
+            } 
+            A_tile[i * TILE_WIDTH + i] = bfloat16(diagonal);
+        }
+
+        push_back_tile(src0_vec, A_tile);
+
+        for (auto& v : X_vector) {
+            v = bfloat16(dist(rng) & 0xFF);
+        }
+
+        // Push back indentity tile
         std::vector<bfloat16> identity_tile(TILE_HEIGHT *  TILE_WIDTH);
         for (int i = 0; i < identity_tile.size(); i++) {
             src0_vec.push_back(bfloat16(1.0f));
         }
 
+        std::vector<bfloat16> B_tile(0);
         for (size_t i = 0; i < TILE_HEIGHT; i++) {
             for (size_t j = 0; j < TILE_WIDTH; j++) {
-                src0_vec.push_back(bfloat16(static_cast<float>(2 * (2 * j + 1))));
+                bfloat16 value{0.0f};
+                for (size_t k = 0; k < TILE_WIDTH; k++) {
+                    value += src0_vec[i*TILE_WIDTH + k] * X_vector[k*TILE_WIDTH + j];
+                }
+                B_tile.push_back(value);
             }
         }
-        //push_back_tile(src0_vec, identity_tile);
+        push_back_tile(src0_vec, B_tile);
+        
+        src1_vec.resize(TILE_WIDTH * TILE_HEIGHT);
+        for (size_t idx = 0; idx < 32; idx++) {
+            src1_vec[idx + TILE_WIDTH * idx] = static_cast<uint16_t>(0xFFFF);
+        }
 
-        // Golden Matmul running on CPU so we can compare later
-        std::vector<bfloat16> golden_vec(TILE_HEIGHT * TILE_WIDTH, 0);
+        for (size_t i = 0; i < LOOP_COUNT; i++) {
+            size_t start_idx = i * TILE_WIDTH;
+            std::vector<uint16_t> identity_matrix(TILE_HEIGHT * TILE_WIDTH);
 
-        // Tilize the input vectors to match the expected tiled layout for the device
-        // The Tenstorrent hardware operates on data in 32x32 tiles rather than standard row-major format.
-        // tilize_nfaces() converts the input matrices from row-major layout to the tiled layout expected by the device.
-        // This transformation groups elements into 32x32 blocks and reorders them in memory so that each tile
-        // (32x32 elements) is stored contiguously. This matches the native data access patterns of the matrix engine
-        // and enables efficient operations on the accelerator.
+            for (size_t idx = start_idx; idx < start_idx + TILE_WIDTH; idx++) {
+                identity_matrix[idx] = static_cast<uint16_t>(0xFFFF);
+            }
+            push_back_tile(src1_vec, identity_matrix);
+        }
+        
+        assert(src1_vec.size() == MASK_ELEM_SIZE);
+
+
         src0_vec = tilize_nfaces(src0_vec, SRC0_SIZE * TILE_HEIGHT, TILE_WIDTH);
         src1_vec = tilize_nfaces(src1_vec, MASK_COUNT * TILE_HEIGHT, TILE_WIDTH);
 
         // Invoke the matrix multiplication on the device
-        constexpr uint32_t RESULT_VEC_SIZE = TILE_HEIGHT * TILE_WIDTH;
-
-        std::vector<bfloat16> result_vec(RESULT_VEC_SIZE);
+        std::vector<bfloat16> result_vec(TILE_HEIGHT * TILE_WIDTH);
         cholesky_single_core(src0_vec, src1_vec, result_vec, false, M, N, K, MASK_COUNT, mesh_device);
         
         // Reverse the tilization to get the result in the row-major format that the CPU expects
@@ -462,32 +305,51 @@ int main() {
 
         fmt::print("Output vector of size {}\n", result_vec.size());
 
-        // Calculate the Pearson correlation coefficient (PCC) between the golden vector and the result vector
-        // This is a measure of how similar the two vectors are.
-        // A PCC close to 1 indicates that the two vectors are very similar.
+        std::vector<bfloat16> B_tile_normalized_golden(TILE_WIDTH * TILE_HEIGHT);
+        for (size_t i = 0; i < TILE_HEIGHT; i++) {
+            for (size_t j = 0; j < TILE_WIDTH; j++) {
+                B_tile_normalized_golden[i * TILE_WIDTH + j] = B_tile[i * TILE_WIDTH + j]/src0_vec[i * TILE_WIDTH + i];
+            }
+        }
+
+        std::vector<bfloat16> A_tile_normalized_golden(TILE_WIDTH * TILE_HEIGHT);
+        for (size_t i = 0; i < TILE_HEIGHT; i++) {
+            for (size_t j = 0; j < TILE_WIDTH; j++) {
+                A_tile_normalized_golden[i * TILE_WIDTH + j] = A_tile[i * TILE_WIDTH + j]/A_tile[i * TILE_WIDTH + i];
+            }
+        }
+        
+#ifdef TSOLVE_DEBUG
+        int ldx = 0;
+        for (auto& src : B_tile_normalized_golden) {
+            if (ldx < TILE_HEIGHT * TILE_WIDTH)
+                std::cout << float(src) << std::endl;
+            ++ldx;
+        }
+        fmt::println("-------Result vector-------");
         int idx = 0;
         for (auto& src : result_vec) {
-            if (idx < 4 * TILE_WIDTH)
+            if (idx < TILE_HEIGHT * TILE_WIDTH)
                 std::cout << float(src) << std::endl;
             ++idx;
         }
+#endif  
 
-        std::cout << "THE RESULTS ARE " << std::endl;
-        idx = 0;
-        for (size_t i = 0; i < 32; ++i) {
-            std::cout << float(src0_vec[32*i]) << std::endl;
+        for (size_t i = 0; i < TILE_HEIGHT; i++) {
+            float max_dev = compute_relative_error(X_vector, result_vec, i * TILE_WIDTH);
+            fmt::print("Found max deviation of {} at depth {} \n", max_dev, i);
         }
-        
-        float pearson = check_bfloat16_vector_pcc(golden_vec, result_vec);
-        fmt::print("Metalium vs Golden -- PCC = {}\n", pearson);
-        TT_FATAL(pearson > 0.97, "PCC not high enough. Result PCC: {}, Expected PCC: 0.97", pearson);
+
+        float max_dev = compute_relative_error(X_vector, result_vec, TILE_HEIGHT * TILE_WIDTH);
+
+        fmt::print("Metalium vs Golden -- PCC = {}\n", max_dev);
+        TT_FATAL(max_dev < 0.1, "Deviation is too high. Result Deviation: {}, Expected PCC: 0.1", max_dev);
 
         pass &= mesh_device->close();
 
     } catch (const std::exception& e) {
         fmt::print(stderr, "Test failed with exception!\n");
         fmt::print(stderr, "{}\n", e.what());
-
         throw;
     }
 

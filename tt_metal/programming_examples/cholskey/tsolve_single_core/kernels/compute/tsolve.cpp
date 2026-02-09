@@ -266,7 +266,7 @@ void MAIN {
     // Creating common divisir
     cb_wait_front(cb_in0, 1);
     mm_init(cb_in0, cb_interm, cb_out);
-    matmul_tiles(cb_in0, cb_interm, 0, 0, 0, false);
+    matmul_tiles(cb_interm, cb_in0, 0, 0, 0, false);
     cb_pop_front(cb_in0, 1);
 
     // Creating A within Ax=B
@@ -297,18 +297,81 @@ void MAIN {
     tile_regs_wait();
 
     cb_reserve_back(cb_interm, 3);
-    pack_tile(1, cb_interm); // Pack A
-    pack_tile(2, cb_interm); // Pack B
-    pack_tile(3, cb_interm);  // Pack X (currently 0)
+    pack_tile(1, cb_interm); // Pack A [0]
+    pack_tile(2, cb_interm); // Pack B [1]
+    pack_tile(3, cb_interm);  // Pack X (currently 0) [2]
     cb_push_back(cb_interm, 3);
-
-    cb_reserve_back(cb_out, 1);
-    pack_tile(1, cb_out);
-    cb_push_back(cb_out, 1);
 
     tile_regs_release();
 // // ------ END PACKER THREAD -------- //
 
+    // We now have the final loop. We perform Ax and then do B - Ax, followed by a mask.
+    const size_t LOOP_COUNT = 32;
+    for (size_t i = 0; i < LOOP_COUNT; i++) {
+// ------------------------------------ MATH Phase -------------------------------- //
+        tile_regs_acquire(); 
+
+        cb_wait_front(cb_interm, 3);
+        
+        // Perform Ax
+        mm_init(cb_interm, cb_interm, cb_out);
+        matmul_tiles(cb_interm, cb_interm, 0, 2, 0, false);
+
+        // Bring in B
+        unary_op_init_common(cb_interm, cb_interm);
+        copy_tile_to_dst_init_short(cb_interm);
+        copy_tile(cb_interm, 1, 1);
+
+        // Perform B-Ax
+        binary_op_init_common(cb_interm, cb_interm, cb_out);
+        sub_binary_tile_init();
+        sub_binary_tile(1, 0, 2);
+
+        // Copy the mask
+        unary_op_init_common(cb_mask, cb_mask);
+        copy_tile_to_dst_init_short(cb_mask);
+        cb_wait_front(cb_mask, 1);
+        copy_tile(cb_mask, 0, 3);
+        cb_pop_front(cb_mask, 1);
+
+        // Store the obtained column in 2
+        binary_op_init_common(cb_mask, cb_in0, cb_interm);  // Unpack, Math, 
+        binary_bitwise_tile_init();
+        bitwise_and_uint16_binary_tile(3, 2, 2);
+
+        // Bring in X
+        unary_op_init_common(cb_interm, cb_interm);
+        copy_tile_to_dst_init_short(cb_interm);
+        copy_tile(cb_interm, 2, 3);
+
+        binary_op_init_common(cb_interm, cb_interm, cb_out);
+        add_binary_tile_init();
+        add_binary_tile(3, 2, 2);
+
+        unary_op_init_common(cb_interm, cb_interm);
+        copy_tile_to_dst_init_short(cb_interm);
+        copy_tile(cb_interm, 0, 0);
+
+        cb_pop_front(cb_interm, 3);
+
+        tile_regs_commit();
+ // ------------------------------------ END MATH Phase -------------------------------- //
+        tile_regs_wait();
+
+        cb_reserve_back(cb_interm, 3);
+        pack_tile(0, cb_interm); // Pack A
+        pack_tile(1, cb_interm); // Pack B
+        pack_tile(2, cb_interm);  // Pack X
+        cb_push_back(cb_interm, 3);
+
+        if (i == LOOP_COUNT - 1) {
+            cb_reserve_back(cb_out, 1);
+            pack_tile(2, cb_out);
+            cb_push_back(cb_out, 1);
+        }
+
+        tile_regs_release();
+    }
 }
 
 }  // namespace NAMESPACE

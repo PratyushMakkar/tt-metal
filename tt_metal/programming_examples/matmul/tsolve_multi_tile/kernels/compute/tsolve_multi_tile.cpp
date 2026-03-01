@@ -4,57 +4,73 @@
 
 #include <cstdint>
 
-#include "debug/dprint.h"
+#include "api/compute/common.h"
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/eltwise_unary.h"
+#include "api/compute/tile_move_copy.h"
 
-#include "compute_kernel_api/common.h"
-#include "compute_kernel_api/eltwise_binary_sfpu.h"
-#include "compute_kernel_api/eltwise_unary/eltwise_unary.h"
-#include "compute_kernel_api/tile_move_copy.h"
-
-#include "compute_kernel_api/matmul.h"
-#include "compute_kernel_api/transpose_wh.h"
-#include "compute_kernel_api/binary_bitwise_sfpu.h"
-#include "compute_kernel_api/eltwise_unary/clamp.h"
-#include "compute_kernel_api/eltwise_unary/sqrt.h"
-#include "compute_kernel_api/cumsum.h"
-#include "compute_kernel_api/eltwise_binary.h"
-#include "compute_kernel_api/binary_bitwise_sfpu.h"
-#include "compute_kernel_api/transpose_wh_dest.h"
-#include "compute_kernel_api/copy_dest_values.h"
-#include "compute_kernel_api/reshuffle.h"
+#include "api/compute/matmul.h"
+#include "api/compute/transpose_wh.h"
+#include "api/compute/binary_bitwise_sfpu.h"
+#include "api/compute/eltwise_unary/clamp.h"
+#include "api/compute/eltwise_unary/sqrt.h"
+#include "api/compute/cumsum.h"
+#include "api/compute/eltwise_binary.h"
+#include "api/compute/binary_bitwise_sfpu.h"
+#include "api/compute/transpose_wh_dest.h"
+#include "api/compute/copy_dest_values.h"
+#include "api/compute/reshuffle.h"
 #include "hostdevcommon/kernel_structs.h"
 
-#include "compute_kernel_api/cb_api.h"
+#include "api/compute/cb_api.h"
 
 using std::uint32_t;
 
+/**
+ * Inputs:
+ * CB_MATRIX_A : The larger A matrix, we also provide an idx to read from.
+ * CB_MASK : A collection of masks.
+ * CB_TILE_B : The B tile. (Modify in place.)
+ * CB_INTERM : A buffer for intermediate data.
+ *
+ */
 ALWI void tsolve_routine(
-    const tt::CBIndex cb_inA = tt::CBIndex::c_0,
-    const tt::CBIndex cb_inB = tt::CBIndex::c_1,
-    const tt::CBIndex cb_mask = tt::CBIndex::c_2,
-    const tt::CBIndex cb_in0 = tt::CBIndex::c_3,
-    const tt::CBIndex cb_interm = tt::CBIndex::c_4,
-    const tt::CBIndex cb_out = tt::CBIndex::c_16) {
+    const tt::CBIndex CB_MATRIX_A,
+    const uint8_t CB_A_TILE_IDX,
+
+    const tt::CBIndex CB_TILE_B,
+    const uint8_t CB_TILE_B_IDX,
+
+    const tt::CBIndex CB_MASK,
+
+    const tt::CBIndex CB_UNIT_TILE,  // We just need the tile of all 1s
+    const tt::CBIndex CB_INTERM) {
     constexpr uint32_t DIM = 32;
     // ------------------------------------ MATH Phase -------------------------------- //
     tile_regs_acquire();
 
     // Wait for matrices A(0)/B(1)
-    unary_op_init_common(cb_mask, cb_mask);
-    copy_tile_to_dst_init_short(cb_mask);
-    // cb_wait_front(cb_mask, 1);
-    copy_tile(cb_mask, 0, 0);
-    // cb_pop_front(cb_mask, 1);
+    /*
+        Here we just get a mask for the diagonal elements so that I can use it to normalize the columns.
+    */
+    unary_op_init_common(CB_MASK, CB_MASK);
+    copy_tile_to_dst_init_short(CB_MASK);
+    // cb_wait_front(CB_MASK, 1);
+    copy_tile(CB_MASK, 0, 0);
+    // cb_pop_front(CB_MASK, 1);
 
-    unary_op_init_common(cb_inA, cb_inA);
-    copy_tile_to_dst_init_short(cb_inA);
-    cb_wait_front(cb_inA, 1);
-    copy_tile(cb_inA, 0, 1);
-    cb_pop_front(cb_inA, 1);
+    unary_op_init_common(CB_MATRIX_A, CB_MATRIX_A);
+    copy_tile_to_dst_init_short(CB_MATRIX_A);
+    // cb_wait_front(CB_MATRIX_A, 1);
+    copy_tile(CB_MATRIX_A, CB_A_TILE_IDX, 1);
+    // cb_pop_front(CB_MATRIX_A, 1);
 
-    binary_op_init_common(cb_mask, cb_inA, cb_interm);  // Unpack, Math,
+    /*
+        Here I actually perform the mask.
+    */
+    // binary_op_init_common(CB_MASK, CB_MATRIX_A, CB_INTERM);  // Unpack, Math,
     binary_bitwise_tile_init();
-    bitwise_and_uint16_binary_tile(0, 1, 0);
+    bitwise_and_binary_tile<DataFormat::UInt16>(0, 1, 0);
 
     tile_regs_commit();
     // ------------------------------------ END MATH Phase -------------------------------- //
@@ -62,11 +78,14 @@ ALWI void tsolve_routine(
     // ------ PACKER THREAD -------- //
     tile_regs_wait();
 
-    cb_reserve_back(cb_interm, 3);
-    pack_tile(0, cb_interm);  // Pack diagonal masked
-    pack_tile(1, cb_interm);  // Pack A
-    pack_tile(2, cb_interm);
-    cb_push_back(cb_interm, 3);
+    /*
+    Pack everything back, pack a 0 tile (since acquire tile clears dest regsiters.)
+    */
+    cb_reserve_back(CB_INTERM, 3);
+    pack_tile(0, CB_INTERM);  // Pack diagonal masked
+    pack_tile(1, CB_INTERM);  // Pack A
+    pack_tile(2, CB_INTERM);
+    cb_push_back(CB_INTERM, 3);
 
     tile_regs_release();
     // ------ END PACKER THREAD -------- //
@@ -74,46 +93,57 @@ ALWI void tsolve_routine(
     // ------------------------------------ MATH Phase -------------------------------- //
     tile_regs_acquire();
 
-    cb_wait_front(cb_interm, 3);
+    cb_wait_front(CB_INTERM, 3);
 
     // Creating divisor where the all elements are the diagonal
-    cb_wait_front(cb_in0, 1);
-    mm_init(cb_in0, cb_interm, cb_out);
-    matmul_tiles(cb_interm, cb_in0, 0, 0, 0, false);
-    cb_pop_front(cb_in0, 1);
+    /*
+     * Multiply with a tile of literall all 1s so that each row is that diagonal element.
+     */
+    mm_init(CB_INTERM, CB_UNIT_TILE, CB_TILE_B);
+    matmul_tiles(CB_INTERM, CB_UNIT_TILE, 0, 0, 0);
+    // cb_pop_front(CB_UNIT_TILE, 1);
 
+    /*
+    Get the A tile back.
+    */
     // Creating A within Ax=B
-    unary_op_init_common(cb_interm, cb_interm);
-    copy_tile_to_dst_init_short(cb_interm);
-    copy_tile(cb_interm, 1, 1);
+    unary_op_init_common(CB_INTERM, CB_INTERM);
+    copy_tile_to_dst_init_short(CB_INTERM);
+    copy_tile(CB_INTERM, 1, 1);
 
-    binary_op_init_common(cb_interm, cb_in0, cb_out);
+    /*
+        Normalize the A tile by the elemnts of the diagonal.
+    */
+    binary_op_init_common(CB_INTERM, CB_INTERM, CB_INTERM);
     div_binary_tile_init();
     div_binary_tile(1, 0, 1);
 
     // Creating B within Ax=B
-    cb_wait_front(cb_inB, 1);
-    unary_op_init_common(cb_inB, cb_inB);
-    copy_tile_to_dst_init_short(cb_inB);
-    copy_tile(cb_inB, 0, 2);
+    cb_wait_front(CB_TILE_B, 1);
+    unary_op_init_common(CB_TILE_B, CB_TILE_B);
+    copy_tile_to_dst_init_short(CB_TILE_B);
+    copy_tile(CB_TILE_B, CB_TILE_B_IDX, 2);
 
-    binary_op_init_common(cb_inB, cb_in0, cb_out);
+    /*
+        Normalize the B tile by the elemnts of the diagonal of tile A.
+    */
+    binary_op_init_common(CB_TILE_B, CB_INTERM, CB_INTERM);
     div_binary_tile_init();
     div_binary_tile(2, 0, 2);
-    cb_pop_front(cb_inB, 1);
+    cb_pop_front(CB_TILE_B, 1);
 
-    cb_pop_front(cb_interm, 3);
+    cb_pop_front(CB_INTERM, 3);
     tile_regs_commit();
     // // ------------------------------------ END MATH Phase -------------------------------- //
 
     // // ------ PACKER THREAD -------- //
     tile_regs_wait();
 
-    cb_reserve_back(cb_interm, 3);
-    pack_tile(1, cb_interm);  // Pack A [0]
-    pack_tile(2, cb_interm);  // Pack B [1]
-    pack_tile(3, cb_interm);  // Pack X (currently 0) [2]
-    cb_push_back(cb_interm, 3);
+    cb_reserve_back(CB_INTERM, 3);
+    pack_tile(1, CB_INTERM);  // Pack A [0]
+    pack_tile(2, CB_INTERM);  // Pack B [1]
+    pack_tile(3, CB_INTERM);  // Pack X (currently 0) [2]
+    cb_push_back(CB_INTERM, 3);
 
     tile_regs_release();
     // // ------ END PACKER THREAD -------- //
@@ -124,235 +154,71 @@ ALWI void tsolve_routine(
         // ------------------------------------ MATH Phase -------------------------------- //
         tile_regs_acquire();
 
-        cb_wait_front(cb_interm, 3);
+        cb_wait_front(CB_INTERM, 3);
 
         // Perform Ax
-        mm_init(cb_interm, cb_interm, cb_out);
-        matmul_tiles(cb_interm, cb_interm, 0, 2, 0, false);
+        mm_init(CB_INTERM, CB_INTERM, CB_INTERM);
+        matmul_tiles(CB_INTERM, CB_INTERM, 0, 2, 0);
 
         // Bring in B
-        unary_op_init_common(cb_interm, cb_interm);
-        copy_tile_to_dst_init_short(cb_interm);
-        copy_tile(cb_interm, 1, 1);
+        unary_op_init_common(CB_INTERM, CB_INTERM);
+        copy_tile_to_dst_init_short(CB_INTERM);
+        copy_tile(CB_INTERM, 1, 1);
 
         // Perform B-Ax
-        binary_op_init_common(cb_interm, cb_interm, cb_out);
+        binary_op_init_common(CB_INTERM, CB_INTERM, CB_INTERM);
         sub_binary_tile_init();
         sub_binary_tile(1, 0, 2);
 
         // Copy the mask
-        unary_op_init_common(cb_mask, cb_mask);
-        copy_tile_to_dst_init_short(cb_mask);
-        // cb_wait_front(cb_mask, 1);
-        copy_tile(cb_mask, i + 1, 3);
-        // cb_pop_front(cb_mask, 1);
+        unary_op_init_common(CB_MASK, CB_MASK);
+        copy_tile_to_dst_init_short(CB_MASK);
+        // cb_wait_front(CB_MASK, 1);
+        copy_tile(CB_MASK, i + 1, 3);
+        // cb_pop_front(CB_MASK, 1);
 
         // Store the obtained column in 2
-        binary_op_init_common(cb_mask, cb_interm, cb_interm);  // Unpack, Math,
+        // binary_op_init_common(CB_MASK, CB_INTERM, CB_INTERM);  // Unpack, Math,
         binary_bitwise_tile_init();
-        bitwise_and_uint16_binary_tile(3, 2, 2);
+        bitwise_and_binary_tile<DataFormat::UInt16>(3, 2, 2);
 
         // Bring in X
-        unary_op_init_common(cb_interm, cb_interm);
-        copy_tile_to_dst_init_short(cb_interm);
-        copy_tile(cb_interm, 2, 3);
+        unary_op_init_common(CB_INTERM, CB_INTERM);
+        copy_tile_to_dst_init_short(CB_INTERM);
+        copy_tile(CB_INTERM, 2, 3);
 
-        binary_op_init_common(cb_interm, cb_interm, cb_out);
+        binary_op_init_common(CB_INTERM, CB_INTERM, CB_INTERM);
         add_binary_tile_init();
         add_binary_tile(3, 2, 2);
 
-        unary_op_init_common(cb_interm, cb_interm);
-        copy_tile_to_dst_init_short(cb_interm);
-        copy_tile(cb_interm, 0, 0);
+        unary_op_init_common(CB_INTERM, CB_INTERM);
+        copy_tile_to_dst_init_short(CB_INTERM);
+        copy_tile(CB_INTERM, 0, 0);
 
-        cb_pop_front(cb_interm, 3);
+        cb_pop_front(CB_INTERM, 3);
 
         tile_regs_commit();
         // ------------------------------------ END MATH Phase -------------------------------- //
         tile_regs_wait();
 
-        cb_reserve_back(cb_interm, 3);
-        pack_tile(0, cb_interm);  // Pack A
-        pack_tile(1, cb_interm);  // Pack B
-        pack_tile(2, cb_interm);  // Pack X
-        cb_push_back(cb_interm, 3);
+        cb_reserve_back(CB_INTERM, 3);
+        pack_tile(0, CB_INTERM);  // Pack A
+        pack_tile(1, CB_INTERM);  // Pack B
+        pack_tile(2, CB_INTERM);  // Pack X
+        cb_push_back(CB_INTERM, 3);
 
         if (i == LOOP_COUNT - 1) {
-            cb_reserve_back(cb_out, 1);
-            pack_tile(2, cb_out);
-            cb_push_back(cb_out, 1);
+            cb_reserve_back(CB_TILE_B, 1);
+            pack_tile(2, CB_TILE_B);
+            cb_push_back(CB_TILE_B, 1);
         }
 
         tile_regs_release();
     }
 
-    // Pop the leftover [A_norm, B_norm, X] from cb_interm before next vector
-    cb_wait_front(cb_interm, 3);
-    cb_pop_front(cb_interm, 3);
-}
-
-ALWI void cholskey_subroutine(
-    const tt::CBIndex chol_cb,
-    const tt::CBIndex mask_cb,
-    const tt::CBIndex output_cb,
-    const bool is_last = false,
-    const tt::CBIndex interm_cb_index = tt::CBIndex::c_2) {
-    constexpr uint32_t CHOL_DEST_IDX = 0;
-    constexpr uint32_t SCRATCH_DEST_IDX = 1;
-    constexpr uint32_t SCRATCH_DEST1_IDX = 2;
-    constexpr uint32_t MASK_DEST_IDX = 3;
-
-    // Wait for matrix inside chol_cb
-    tile_regs_acquire();
-
-    unary_op_init_common(chol_cb, output_cb);
-    copy_tile_to_dst_init_short(chol_cb);
-    cb_wait_front(chol_cb, 1);
-    copy_tile(chol_cb, 0, CHOL_DEST_IDX);
-
-    unary_op_init_common(mask_cb, mask_cb);
-    copy_tile_to_dst_init_short(mask_cb);
-
-    cb_wait_front(mask_cb, 1);
-    copy_tile(mask_cb, 0, MASK_DEST_IDX);
-    cb_pop_front(mask_cb, 1);
-
-    cb_wait_front(mask_cb, 1);
-    copy_tile(mask_cb, 0, MASK_DEST_IDX + 1);
-    cb_pop_front(mask_cb, 1);
-
-    binary_op_init_common(chol_cb, mask_cb, output_cb);
-    binary_bitwise_tile_init();
-    bitwise_and_uint16_binary_tile(CHOL_DEST_IDX, MASK_DEST_IDX, SCRATCH_DEST_IDX);
-
-    unary_op_init_common(chol_cb, output_cb);
-    cumsum_tile_init();
-    cumsum_tile(SCRATCH_DEST_IDX);
-
-    sqrt_tile_init();
-    sqrt_tile(SCRATCH_DEST_IDX);
-
-    binary_op_init_common(chol_cb, chol_cb, output_cb);  // Unpack, Math, Pack
-    div_binary_tile_init();
-    div_binary_tile(CHOL_DEST_IDX, SCRATCH_DEST_IDX, SCRATCH_DEST_IDX);
-
-    unary_op_init_common(chol_cb, chol_cb);
-    transpose_wh_dest_init_short();
-    transpose_wh_dest(SCRATCH_DEST_IDX);
-
-    binary_op_init_common(chol_cb, mask_cb, output_cb);  // Unpack, Math,
-    binary_bitwise_tile_init();
-    bitwise_and_uint16_binary_tile(SCRATCH_DEST_IDX, MASK_DEST_IDX + 1, SCRATCH_DEST_IDX);
-
-    tile_regs_commit();
-
-    // ------ PACKER THREAD -------- //
-    tile_regs_wait();
-
-    cb_reserve_back(interm_cb_index, 2);
-    pack_tile(SCRATCH_DEST_IDX, interm_cb_index);
-    pack_tile(SCRATCH_DEST_IDX, interm_cb_index);
-    cb_push_back(interm_cb_index, 2);
-
-    tile_regs_release();
-
-    // ------ END PACKER THREAD -------- //
-    DPRINT_MATH(DPRINT << "About to transpose " << static_cast<int>(is_last) << ENDL());
-    // ------------------------------------ TRANSPOSE MATH Phase -------------------------------- //
-    tile_regs_acquire();
-    unary_op_init_common(interm_cb_index, interm_cb_index);
-
-    cb_wait_front(interm_cb_index, 2);
-    transpose_wh_init(interm_cb_index, interm_cb_index);
-    transpose_wh_tile(interm_cb_index, 0, SCRATCH_DEST_IDX);
-    copy_tile_to_dst_init_short(interm_cb_index);
-    copy_tile(interm_cb_index, 1, SCRATCH_DEST1_IDX);
-
-    cb_pop_front(interm_cb_index, 2);
-
-    tile_regs_commit();
-    // ------ END MATH THREAD ------- //
-
-    // ------ PACKER THREAD -------- //
-    tile_regs_wait();
-
-    cb_reserve_back(interm_cb_index, 2);
-    pack_tile(SCRATCH_DEST_IDX, interm_cb_index);
-    pack_tile(SCRATCH_DEST1_IDX, interm_cb_index);
-    cb_push_back(interm_cb_index, 2);
-
-    tile_regs_release();
-    // ------ END PACKER THREAD -------- //
-
-    // ------------------------------------ MATMUL MATH Phase ---------------------------------- //
-    tile_regs_acquire();
-    cb_wait_front(interm_cb_index, 2);
-
-    mm_init(interm_cb_index, interm_cb_index, output_cb);
-    matmul_tiles(interm_cb_index, interm_cb_index, 0, 1, SCRATCH_DEST_IDX, false);
-
-    // Final Addition
-    unary_op_init_common(chol_cb, output_cb);
-    copy_tile_init(chol_cb);
-    copy_tile(chol_cb, 0, CHOL_DEST_IDX);
-
-    binary_op_init_common(chol_cb, interm_cb_index, interm_cb_index);  // Unpack, Math, Pack
-    sub_binary_tile_init();
-    sub_binary_tile(CHOL_DEST_IDX, SCRATCH_DEST_IDX, SCRATCH_DEST_IDX);
-
-    cb_wait_front(mask_cb, 1);
-    unary_op_init_common(mask_cb, mask_cb);
-    copy_tile_init(mask_cb);
-    copy_tile(mask_cb, 0, MASK_DEST_IDX);
-    cb_pop_front(mask_cb, 1);
-
-    binary_op_init_common(interm_cb_index, mask_cb, interm_cb_index);  // Unpack, Math,
-    binary_bitwise_tile_init();
-    bitwise_and_uint16_binary_tile(SCRATCH_DEST_IDX, MASK_DEST_IDX, SCRATCH_DEST_IDX);
-
-    unary_op_init_common(interm_cb_index, interm_cb_index);
-    copy_tile_init(interm_cb_index);
-    copy_tile(interm_cb_index, 0, SCRATCH_DEST1_IDX);
-
-    binary_op_init_common(interm_cb_index, interm_cb_index, interm_cb_index);  // Unpack, Math, Pack
-    add_binary_tile_init();
-    add_binary_tile(SCRATCH_DEST1_IDX, SCRATCH_DEST_IDX, SCRATCH_DEST_IDX);
-
-    cb_pop_front(interm_cb_index, 2);
-    cb_pop_front(chol_cb, 1);
-
-    tile_regs_commit();
-    // ------ END MATH THREAD ------- //
-
-    // ------ PACKER THREAD -------- //
-    tile_regs_wait();
-
-    DPRINT_MATH(DPRINT << "About to push data" << static_cast<int>(is_last) << ENDL());
-
-    if (is_last) {
-        cb_reserve_back(output_cb, 1);
-        pack_tile(SCRATCH_DEST_IDX, output_cb);
-        cb_push_back(output_cb, 1);
-    } else {
-        cb_reserve_back(chol_cb, 1);
-        pack_tile(SCRATCH_DEST_IDX, chol_cb);
-        cb_push_back(chol_cb, 1);
-    }
-
-    tile_regs_release();
-    // ------ END PACKER THREAD -------- //
-}
-
-ALWI void cholskey_loop(
-    const tt::CBIndex chol_cb,
-    const tt::CBIndex mask_cb,
-    const tt::CBIndex output_cb,
-    const tt::CBIndex interm_cb_index = tt::CBIndex::c_2) {
-    constexpr uint32_t DIM = 32;
-    for (size_t i = 0; i < DIM; i++) {
-        const bool is_last = (i == DIM - 1);
-        cholskey_subroutine(chol_cb, mask_cb, output_cb, is_last);
-    }
+    // Pop the leftover [A_norm, B_norm, X] from CB_INTERM before next vector
+    cb_wait_front(CB_INTERM, 3);
+    cb_pop_front(CB_INTERM, 3);
 }
 
 namespace NAMESPACE {
@@ -385,45 +251,105 @@ namespace NAMESPACE {
  */
 
 void MAIN {
-    const uint32_t Mt = get_compile_time_arg_val(0);
-    const uint32_t Kt = get_compile_time_arg_val(1);
-    const uint32_t Nt = get_compile_time_arg_val(2);
-
-    constexpr tt::CBIndex cb_in0 = tt::CBIndex::c_3;
-    constexpr tt::CBIndex cb_out = tt::CBIndex::c_16;
-    constexpr tt::CBIndex cb_mask = tt::CBIndex::c_2;
-
-    constexpr uint32_t TILE_DIM = 32;  // Convert it to compile time arg.
-    constexpr uint32_t MAT_SIZE = 10;
     constexpr uint32_t MASK_COUNT = 33;
 
-    constexpr uint32_t LOWER_TRIANGULAR_SIZE = 16;
-    const uint32_t NUM_ROWS = 4;
+    constexpr uint32_t LOWER_TRIANGULAR_SIZE = 10;
+    constexpr uint32_t NUM_ROWS = 4;
 
-    cb_wait_front(cb_mask, MASK_COUNT);
+    constexpr tt::CBIndex CB_MATRIX_A = tt::CBIndex::c_0;
+    constexpr tt::CBIndex CB_VECTOR_B = tt::CBIndex::c_1;
+    constexpr tt::CBIndex CB_SOLUTION_VEC = tt::CBIndex::c_2;
 
-    cb_wait_front(cb_inA, LOWER_TRIANGULAR_SIZE);
-    for (int row = 0; row < NUM_ROWS; row++) {
-        mm_init();
-        tile_regs_acquire();
+    constexpr tt::CBIndex CB_INTERM_SOLUTION_VEC = tt::CBIndex::c_3;
+    constexpr tt::CBIndex CB_INTERM_TSOLVE_RHS = tt::CBIndex::c_4;  // Tsolve routine (in : B tile, out: X solution )
+
+    constexpr tt::CBIndex CB_MASK = tt::CBIndex::c_5;       // Masks for Tsolve routine
+    constexpr tt::CBIndex CB_UNIT_TILE = tt::CBIndex::c_6;  // A tile of unit elements
+    constexpr tt::CBIndex CB_INTERM = tt::CBIndex::c_7;     // Tsolve routine intermediates
+
+    constexpr uint32_t ACCUM_DEST_IDX = 0;
+    constexpr uint32_t TSOLVE_RHS_DEST_IDX = 1;
+
+    cb_wait_front(CB_MASK, MASK_COUNT);
+    cb_wait_front(CB_MATRIX_A, LOWER_TRIANGULAR_SIZE);
+    cb_wait_front(CB_VECTOR_B, NUM_ROWS);
+
+    cb_wait_front(CB_UNIT_TILE, 1U);
+
+    uint32_t matrix_a_tile_idx = 0;
+    for (uint8_t row = 0; row < NUM_ROWS; row++) {
+        cb_wait_front(CB_INTERM_SOLUTION_VEC, row);
+        mm_init(CB_MATRIX_A, CB_INTERM_SOLUTION_VEC, CB_INTERM_SOLUTION_VEC);
+
+        tile_regs_acquire();  // Clear the tiles
         for (int col = 0; col < row; col++) {
-            matmul_tiles(/* ... */);
+            matmul_tiles(CB_MATRIX_A, CB_INTERM_SOLUTION_VEC, matrix_a_tile_idx, col, ACCUM_DEST_IDX /* ACCUM MODE */);
+            matrix_a_tile_idx++;
         }
 
-        sub_tile_init();
+        // Copy the tile into a register
+        unary_op_init_common(CB_VECTOR_B, CB_VECTOR_B);
+        copy_tile_init(CB_VECTOR_B);
+        copy_tile(CB_VECTOR_B, row, TSOLVE_RHS_DEST_IDX);
 
+        binary_op_init_common(CB_VECTOR_B, CB_INTERM_SOLUTION_VEC, CB_INTERM_SOLUTION_VEC);
+        sub_binary_tile_init();
+        sub_binary_tile(TSOLVE_RHS_DEST_IDX, ACCUM_DEST_IDX, TSOLVE_RHS_DEST_IDX);
+        tile_regs_commit();
+
+        // Pack B
+        tile_regs_wait();
+        cb_reserve_back(CB_INTERM_TSOLVE_RHS, 1);
+        pack_tile(TSOLVE_RHS_DEST_IDX, CB_INTERM_TSOLVE_RHS);
+        cb_push_back(CB_INTERM_TSOLVE_RHS, 1);
         tile_regs_release();
 
         // Pack tile back
+        // TODO : Refactor tsolve routine. Expects tile back in CB_INTERM_TSOLVE_RHS.
+        tsolve_routine(CB_MATRIX_A, matrix_a_tile_idx, CB_INTERM_TSOLVE_RHS, 0, CB_MASK, CB_UNIT_TILE, CB_INTERM);
+        matrix_a_tile_idx++;
+
+        tt::CBIndex writeback_buffer = (row == NUM_ROWS - 1) ? CB_SOLUTION_VEC : CB_INTERM_SOLUTION_VEC;
+        // Writeback to growing solution vector
+        // NOTE: Do NOT pop CB_INTERM_SOLUTION_VEC yet — we still need to read old solutions from it.
+        cb_reserve_back(writeback_buffer, row + 1);
+
+        // Copy previous solutions from CB_INTERM_SOLUTION_VEC (read side) to writeback_buffer (write side)
+        for (uint8_t idx = 0; idx < row; idx++) {
+            tile_regs_acquire();
+            unary_op_init_common(CB_INTERM_SOLUTION_VEC, CB_INTERM_SOLUTION_VEC);
+            copy_tile_init(CB_INTERM_SOLUTION_VEC);
+            copy_tile(CB_INTERM_SOLUTION_VEC, idx, TSOLVE_RHS_DEST_IDX);
+            tile_regs_commit();
+
+            tile_regs_wait();
+            pack_tile(TSOLVE_RHS_DEST_IDX, writeback_buffer);
+            tile_regs_release();
+        }
+
+        // Copy new solution from tsolve routine
+        tile_regs_acquire();
+        cb_wait_front(CB_INTERM_TSOLVE_RHS, 1);
+        unary_op_init_common(CB_INTERM_TSOLVE_RHS, CB_INTERM_TSOLVE_RHS);
+        copy_tile_init(CB_INTERM_TSOLVE_RHS);
+        copy_tile(CB_INTERM_TSOLVE_RHS, 0, TSOLVE_RHS_DEST_IDX);
+        cb_pop_front(CB_INTERM_TSOLVE_RHS, 1);
+        tile_regs_commit();
+
         tile_regs_wait();
-        tsolve_routine();
+        pack_tile(TSOLVE_RHS_DEST_IDX, writeback_buffer);
         tile_regs_release();
+
+        cb_push_back(writeback_buffer, row + 1);
+
+        // Now pop old solutions — they have been copied to writeback_buffer
+        cb_pop_front(CB_INTERM_SOLUTION_VEC, row);
     }
 
-    cb_pop_front(cb_mask, MASK_COUNT);
-
-    DPRINT_MATH(DPRINT << "Finished computing" << ENDL());
-    // Wait for 25 Blocks and then stream each one individually.
+    cb_pop_front(CB_UNIT_TILE, 1U);
+    cb_pop_front(CB_MATRIX_A, LOWER_TRIANGULAR_SIZE);
+    cb_pop_front(CB_VECTOR_B, NUM_ROWS);
+    cb_pop_front(CB_MASK, MASK_COUNT);
 }
 
 }  // namespace NAMESPACE

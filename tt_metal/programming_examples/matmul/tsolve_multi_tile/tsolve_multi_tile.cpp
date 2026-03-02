@@ -58,7 +58,7 @@ inline void push_back_tile(std::vector<T>& src_vec, const std::vector<T>& untile
 //   c_7: CB_INTERM          - Tsolve routine intermediates (3 tiles)
 void tsolve_single_core(
     const std::vector<bfloat16>& a,
-    const std::vector<uint16_t>& masks,
+    const std::vector<bfloat16>& masks,
     std::vector<bfloat16>& output,
     uint32_t NUM_ROWS,
     uint32_t NUM_A_TILES,
@@ -72,10 +72,8 @@ void tsolve_single_core(
     CoreCoord core({0, 0});
 
     uint32_t single_tile_size = sizeof(bfloat16) * TILE_HEIGHT * TILE_WIDTH;
-    uint32_t single_tile_mask_size = sizeof(uint16_t) * TILE_HEIGHT * TILE_WIDTH;
-
     tt::DataFormat cb_data_format = tt::DataFormat::Float16_b;
-    tt::DataFormat cb_mask_format = tt::DataFormat::UInt16;
+    tt::DataFormat cb_mask_format = tt::DataFormat::Float16_b;
     MathFidelity math_fidelity = MathFidelity::HiFi4;
 
     // DRAM buffers
@@ -83,7 +81,7 @@ void tsolve_single_core(
         .page_size = single_tile_size, .buffer_type = tt_metal::BufferType::DRAM};
 
     distributed::ReplicatedBufferConfig buffer_config_A{.size = sizeof(bfloat16) * a.size()};
-    distributed::ReplicatedBufferConfig buffer_config_masks{.size = sizeof(uint16_t) * masks.size()};
+    distributed::ReplicatedBufferConfig buffer_config_masks{.size = sizeof(bfloat16) * masks.size()};
     distributed::ReplicatedBufferConfig buffer_config_out{.size = NUM_ROWS * single_tile_size};
 
     auto src0_dram_buffer = distributed::MeshBuffer::create(buffer_config_A, dram_config, mesh_device.get());
@@ -129,9 +127,8 @@ void tsolve_single_core(
 
     // c_5: CB_MASK — masks for single-tile tsolve routine (UInt16)
     uint32_t cb5_index = CBIndex::c_5;
-    CircularBufferConfig cb5_config =
-        CircularBufferConfig(NUM_MASKS * single_tile_mask_size, {{cb5_index, cb_mask_format}})
-            .set_page_size(cb5_index, single_tile_mask_size);
+    CircularBufferConfig cb5_config = CircularBufferConfig(NUM_MASKS * single_tile_size, {{cb5_index, cb_mask_format}})
+                                          .set_page_size(cb5_index, single_tile_size);
     tt_metal::CreateCircularBuffer(program, core, cb5_config);
 
     // c_6: CB_UNIT_TILE — tile of all 1.0
@@ -228,10 +225,10 @@ int main() {
                     uint32_t global_i = block_row * TILE_HEIGHT + i;
                     if (block_row == block_col) {
                         // Diagonal block: 2.0 on diagonal
-                        L_full[global_i * FULL_DIM + (block_col * TILE_WIDTH + i)] = 2.0f;
+                        L_full[global_i * FULL_DIM + (block_col * TILE_WIDTH + i)] = 4.0f;
                     } else {
                         // Off-diagonal block: 0.5 on block diagonal
-                        L_full[global_i * FULL_DIM + (block_col * TILE_WIDTH + i)] = 0.5f;
+                        L_full[global_i * FULL_DIM + (block_col * TILE_WIDTH + i)] = 1.0f;
                     }
                 }
             }
@@ -294,20 +291,20 @@ int main() {
         src0_vec = tilize_nfaces(src0_vec, total_src0_tiles * TILE_HEIGHT, TILE_WIDTH);
 
         // ---- Pack src1: [33 mask tiles] ----
-        std::vector<uint16_t> src1_vec;
+        std::vector<bfloat16> src1_vec;
 
         // Mask 0: diagonal mask (1s on diagonal)
-        src1_vec.resize(TILE_WIDTH * TILE_HEIGHT, 0);
+        src1_vec.resize(TILE_WIDTH * TILE_HEIGHT, bfloat16(0.0f));
         for (size_t idx = 0; idx < 32; idx++) {
-            src1_vec[idx + TILE_WIDTH * idx] = static_cast<uint16_t>(0xFFFF);
+            src1_vec[idx + TILE_WIDTH * idx] = bfloat16(1.0f);
         }
 
         // Masks 1-32: column masks (1s in a single column, spanning all rows)
         for (size_t i = 0; i < LOOP_COUNT; i++) {
             size_t start_idx = i * TILE_WIDTH;
-            std::vector<uint16_t> col_mask(TILE_HEIGHT * TILE_WIDTH, 0);
+            std::vector<bfloat16> col_mask(TILE_HEIGHT * TILE_WIDTH, bfloat16(0.0f));
             for (size_t idx = start_idx; idx < start_idx + TILE_WIDTH; idx++) {
-                col_mask[idx] = static_cast<uint16_t>(0xFFFF);
+                col_mask[idx] = bfloat16(1.0f);
             }
             push_back_tile(src1_vec, col_mask);
         }
@@ -324,6 +321,21 @@ int main() {
         auto end = std::chrono::high_resolution_clock::now();
         std::chrono::duration<double, std::milli> duration = end - start;
         fmt::print("Total time: {:.2f} ms\n", duration.count());
+
+        // ---- Print first tile (raw, before untilize) ----
+        {
+            fmt::print("=== First received tile (untilized) ===\n");
+            std::vector<bfloat16> first_tile_raw(
+                result_vec.begin() + 2 * TILE_HEIGHT * TILE_WIDTH, result_vec.begin() + 3 * TILE_HEIGHT * TILE_WIDTH);
+            auto first_tile = untilize_nfaces(first_tile_raw, TILE_HEIGHT, TILE_WIDTH);
+            for (uint32_t r = 0; r < TILE_HEIGHT; r++) {
+                for (uint32_t c = 0; c < TILE_WIDTH; c++) {
+                    fmt::print("{:8.4f} ", static_cast<float>(first_tile[r * TILE_WIDTH + c]));
+                }
+                fmt::print("\n");
+            }
+            fmt::print("=======================================\n");
+        }
 
         // ---- Validate ----
         // Untilize output: NUM_ROWS tiles → (NUM_ROWS*32) × 32

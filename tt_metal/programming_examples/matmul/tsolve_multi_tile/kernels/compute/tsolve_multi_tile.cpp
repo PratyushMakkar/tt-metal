@@ -47,8 +47,7 @@ ALWI void tsolve_routine(
     const tt::CBIndex CB_INTERM) {
     constexpr uint32_t DIM = 32;
 
-    static int cnt = 0;
-
+    static int cnt = 0;  // DEBUG
     cnt++;
     // ------------------------------------ MATH Phase -------------------------------- //
     tile_regs_acquire();
@@ -59,15 +58,11 @@ ALWI void tsolve_routine(
     */
     unary_op_init_common(CB_MASK, CB_MASK);
     copy_tile_init(CB_MASK);
-    // cb_wait_front(CB_MASK, 1);
     copy_tile(CB_MASK, 0, 0);
-    // cb_pop_front(CB_MASK, 1);
 
     unary_op_init_common(CB_MATRIX_A, CB_MATRIX_A);
     copy_tile_init(CB_MATRIX_A);
-    // cb_wait_front(CB_MATRIX_A, 1);
     copy_tile(CB_MATRIX_A, CB_A_TILE_IDX, 1);
-    // cb_pop_front(CB_MATRIX_A, 1);
 
     /*
         Here I actually perform the mask.
@@ -332,17 +327,17 @@ void MAIN {
 
         // Copy previous solutions from CB_INTERM_SOLUTION_VEC (read side) to writeback_buffer (write side)
         for (uint8_t idx = 0; idx < row; idx++) {
-            int read_idx = (idx == 2) ? 1 : idx;  // FIXME
-
             tile_regs_acquire();
             unary_op_init_common(CB_INTERM_SOLUTION_VEC, CB_INTERM_SOLUTION_VEC);
             copy_tile_init(CB_INTERM_SOLUTION_VEC);
-            copy_tile(CB_INTERM_SOLUTION_VEC, read_idx, TSOLVE_RHS_DEST_IDX);
+            copy_tile(CB_INTERM_SOLUTION_VEC, 0, TSOLVE_RHS_DEST_IDX);
             tile_regs_commit();
 
             tile_regs_wait();
             pack_tile(TSOLVE_RHS_DEST_IDX, writeback_buffer);
             tile_regs_release();
+
+            cb_pop_front(CB_INTERM_SOLUTION_VEC, 1);
         }
 
         // Copy new solution from tsolve routine
@@ -360,8 +355,7 @@ void MAIN {
 
         cb_push_back(writeback_buffer, row + 1);
 
-        // Now pop old solutions — they have been copied to writeback_buffer
-        cb_pop_front(CB_INTERM_SOLUTION_VEC, row);
+        // We pop the old solutions as we read them out — they have been copied to writeback_buffer
     }
 
     cb_pop_front(CB_UNIT_TILE, 1U);

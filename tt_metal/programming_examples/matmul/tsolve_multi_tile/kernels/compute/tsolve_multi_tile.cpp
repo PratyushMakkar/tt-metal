@@ -254,8 +254,8 @@ namespace NAMESPACE {
 void MAIN {
     constexpr uint32_t MASK_COUNT = 33;
 
-    constexpr uint32_t LOWER_TRIANGULAR_SIZE = 10;
-    constexpr uint32_t NUM_ROWS = 4;
+    constexpr uint32_t LOWER_TRIANGULAR_SIZE = 36;
+    constexpr uint32_t NUM_ROWS = 8;
 
     constexpr tt::CBIndex CB_MATRIX_A = tt::CBIndex::c_0;
     constexpr tt::CBIndex CB_VECTOR_B = tt::CBIndex::c_1;
@@ -277,9 +277,20 @@ void MAIN {
 
     cb_wait_front(CB_UNIT_TILE, 1U);
 
+    tile_regs_acquire();
+    tile_regs_commit();
+
+    tile_regs_wait();
+    cb_reserve_back(CB_INTERM_SOLUTION_VEC, NUM_ROWS);
+    for (uint8_t idx = 0; idx < NUM_ROWS; idx++) {
+        pack_tile(0, CB_INTERM_SOLUTION_VEC);
+    }
+    cb_push_back(CB_INTERM_SOLUTION_VEC, NUM_ROWS);
+    tile_regs_release();
+
     uint32_t matrix_a_tile_idx = 0;
     for (uint8_t row = 0; row < NUM_ROWS; row++) {
-        cb_wait_front(CB_INTERM_SOLUTION_VEC, row);
+        cb_wait_front(CB_INTERM_SOLUTION_VEC, NUM_ROWS);
 
         tile_regs_acquire();
 
@@ -317,27 +328,24 @@ void MAIN {
         // Pack tile back
         // TODO : Refactor tsolve routine. Expects tile back in CB_INTERM_TSOLVE_RHS.
         tsolve_routine(CB_MATRIX_A, matrix_a_tile_idx, CB_INTERM_TSOLVE_RHS, 0, CB_MASK, CB_UNIT_TILE, CB_INTERM);
-        // if (row == 2) return;
         matrix_a_tile_idx++;
 
         tt::CBIndex writeback_buffer = (row == (NUM_ROWS - 1)) ? CB_SOLUTION_VEC : CB_INTERM_SOLUTION_VEC;
         // Writeback to growing solution vector
         // NOTE: Do NOT pop CB_INTERM_SOLUTION_VEC yet — we still need to read old solutions from it.
-        cb_reserve_back(writeback_buffer, row + 1);
+        cb_reserve_back(writeback_buffer, NUM_ROWS);
 
         // Copy previous solutions from CB_INTERM_SOLUTION_VEC (read side) to writeback_buffer (write side)
         for (uint8_t idx = 0; idx < row; idx++) {
             tile_regs_acquire();
             unary_op_init_common(CB_INTERM_SOLUTION_VEC, CB_INTERM_SOLUTION_VEC);
             copy_tile_init(CB_INTERM_SOLUTION_VEC);
-            copy_tile(CB_INTERM_SOLUTION_VEC, 0, TSOLVE_RHS_DEST_IDX);
+            copy_tile(CB_INTERM_SOLUTION_VEC, idx, TSOLVE_RHS_DEST_IDX);
             tile_regs_commit();
 
             tile_regs_wait();
             pack_tile(TSOLVE_RHS_DEST_IDX, writeback_buffer);
             tile_regs_release();
-
-            cb_pop_front(CB_INTERM_SOLUTION_VEC, 1);
         }
 
         // Copy new solution from tsolve routine
@@ -350,10 +358,13 @@ void MAIN {
         tile_regs_commit();
 
         tile_regs_wait();
-        pack_tile(TSOLVE_RHS_DEST_IDX, writeback_buffer);
+        for (uint8_t idx = row; idx < NUM_ROWS; idx++) {
+            pack_tile(TSOLVE_RHS_DEST_IDX, writeback_buffer);
+        }
         tile_regs_release();
 
-        cb_push_back(writeback_buffer, row + 1);
+        cb_push_back(writeback_buffer, NUM_ROWS);
+        cb_pop_front(CB_INTERM_SOLUTION_VEC, NUM_ROWS);
 
         // We pop the old solutions as we read them out — they have been copied to writeback_buffer
     }

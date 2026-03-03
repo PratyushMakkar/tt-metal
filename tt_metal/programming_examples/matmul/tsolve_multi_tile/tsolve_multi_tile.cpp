@@ -109,11 +109,11 @@ void tsolve_single_core(
                                           .set_page_size(cb2_index, single_tile_size);
     tt_metal::CreateCircularBuffer(program, core, cb2_config);
 
-    // c_3: CB_INTERM_SOLUTION_VEC — growing intermediate solution
-    // Needs to hold old solutions (read side) + new solutions (write side) simultaneously.
-    // Max simultaneous usage: row=2 needs 2 old + 3 new = 5 tiles.
+    // c_3: CB_INTERM_SOLUTION_VEC — double-buffered solution vector.
+    // All cb_* calls use NUM_ROWS tiles, so size must be 2*NUM_ROWS to allow
+    // reading the old set while writing the new set.
     uint32_t cb3_index = CBIndex::c_3;
-    uint32_t cb3_num_tiles = 5;
+    uint32_t cb3_num_tiles = 2 * NUM_ROWS;
     CircularBufferConfig cb3_config =
         CircularBufferConfig(cb3_num_tiles * single_tile_size, {{cb3_index, cb_data_format}})
             .set_page_size(cb3_index, single_tile_size);
@@ -209,7 +209,7 @@ int main() {
 
         // Multi-tile triangular solve parameters
         // L is a NUM_ROWS×NUM_ROWS block lower triangular matrix (each block is 32×32)
-        constexpr uint32_t NUM_ROWS = 4;
+        constexpr uint32_t NUM_ROWS = 8;
         constexpr uint32_t LOWER_TRIANGULAR_SIZE = NUM_ROWS * (NUM_ROWS + 1) / 2;  // 10
         constexpr uint32_t LOOP_COUNT = 32U;
         constexpr uint32_t MASK_COUNT = LOOP_COUNT + 1U;       // 33
